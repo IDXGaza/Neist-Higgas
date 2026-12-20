@@ -1,0 +1,8 @@
+{
+  "name": "Remix Manga Mayhem Arena",
+  "description": "Fast-paced, multiplayer manga-style shooter featuring chaotic combat, customizable trophies, and fluid touch controls for mobile.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

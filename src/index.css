@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #12131f;
+    color: #ffffff;
+    font-family: 'Trebuchet MS', 'Impact', system-ui, -apple-system, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+.manga-panel {
+  background-color: #fffdf5;
+  color: #111118;
+  border: 4px solid #111118;
+  box-shadow: 6px 6px 0px #111118;
+}
+
+.manga-panel-dark {
+  background-color: rgba(18, 20, 36, 0.94);
+  color: #ffffff;
+  border: 3px solid #111118;
+  box-shadow: 5px 5px 0px #111118;
+}
+
+.manga-btn {
+  border: 3px solid #111118;
+  box-shadow: 4px 4px 0px #111118;
+  transition: transform 90ms ease, box-shadow 90ms ease;
+}
+
+.manga-btn:active:not(:disabled) {
+  transform: translate(3px, 3px);
+  box-shadow: 1px 1px 0px #111118;
+}
+
+.manga-title-text {
+  font-family: 'Impact', 'Arial Black', system-ui, sans-serif;
+  letter-spacing: 0.04em;
+  -webkit-text-stroke: 2px #111118;
+  paint-order: stroke fill;
+  text-shadow: 3px 3px 0px #111118;
+}
+
+.manga-hud-num {
+  font-variant-numeric: tabular-nums;
+  font-family: 'Impact', 'Arial Black', system-ui, sans-serif;
+  -webkit-text-stroke: 1.5px #111118;
+  paint-order: stroke fill;
+  text-shadow: 2px 2px 0px #111118;
+}
+
+.halftone-bg {
+  background-image: radial-gradient(rgba(17, 17, 24, 0.14) 1.5px, transparent 1.5px);
+  background-size: 10px 10px;
+}
+
+@keyframes speedLineSpin {
+  0% {
+    transform: scale(1) rotate(0deg);
+  }
+  50% {
+    transform: scale(1.06) rotate(1.5deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+.speed-lines-overlay {
+  background: repeating-conic-gradient(
+    from 0deg at 50% 50%,
+    rgba(255, 255, 255, 0) 0deg 6deg,
+    rgba(255, 255, 255, 0.28) 6deg 7.2deg,
+    rgba(255, 240, 120, 0.18) 7.2deg 8deg
+  );
+  mask-image: radial-gradient(circle at center, transparent 42%, black 85%);
+  -webkit-mask-image: radial-gradient(circle at center, transparent 42%, black 85%);
+  animation: speedLineSpin 0.22s linear infinite;
+}
+
+.grab-glow {
+  box-shadow: 0 0 0 4px #111118, 0 0 22px 6px #fde047;
+}
