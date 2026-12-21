@@ -245,3 +245,119 @@ export function estimateSerializedBytes(value: unknown): number {
     return 0;
   }
 }
+
+// --- Quantized binary client input (11 bytes vs ~175 bytes JSON) ---
+export const NET_INPUT_MAGIC = 0x5349; // "SI"
+export const NET_ACK_MAGIC = 0x5341;   // "SA"
+
+const INPUT_FLAG_JUMP_PRESSED = 1 << 0;
+const INPUT_FLAG_JUMP_HELD = 1 << 1;
+const INPUT_FLAG_SLIDE_PRESSED = 1 << 2;
+const INPUT_FLAG_SPRINT = 1 << 3;
+const inputScratchBuf = new ArrayBuffer(11);
+const inputScratchView = new DataView(inputScratchBuf);
+const ackScratchBuf = new ArrayBuffer(6);
+const ackScratchView = new DataView(ackScratchBuf);
+
+function clampInt8(v: number): number {
+  const q = Math.round(v * 127);
+  return q > 127 ? 127 : q < -127 ? -127 : q;
+}
+
+export function encodeBinaryInput(input: {
+  seq: number;
+  moveX: number;
+  moveZ: number;
+  yaw: number;
+  pitch: number;
+  jumpPressed: boolean;
+  jumpHeld: boolean;
+  slidePressed: boolean;
+  sprint: boolean;
+}): ArrayBuffer {
+  let flags = 0;
+  if (input.jumpPressed) flags |= INPUT_FLAG_JUMP_PRESSED;
+  if (input.jumpHeld) flags |= INPUT_FLAG_JUMP_HELD;
+  if (input.slidePressed) flags |= INPUT_FLAG_SLIDE_PRESSED;
+  if (input.sprint) flags |= INPUT_FLAG_SPRINT;
+  inputScratchView.setUint16(0, NET_INPUT_MAGIC, true);
+  inputScratchView.setUint16(2, input.seq & 0xffff, true);
+  inputScratchView.setInt8(4, clampInt8(input.moveX));
+  inputScratchView.setInt8(5, clampInt8(input.moveZ));
+  inputScratchView.setInt16(6, quantizeInt16(wrapAngleRad(input.yaw), ANGLE_SCALE), true);
+  inputScratchView.setInt16(8, quantizeInt16(wrapAngleRad(input.pitch), ANGLE_SCALE), true);
+  inputScratchView.setUint8(10, flags);
+  return inputScratchBuf.slice(0);
+}
+
+export function decodeBinaryInput(buf: ArrayBuffer): {
+  seq: number;
+  moveX: number;
+  moveZ: number;
+  yaw: number;
+  pitch: number;
+  jumpPressed: boolean;
+  jumpHeld: boolean;
+  slidePressed: boolean;
+  sprint: boolean;
+} | null {
+  if (buf.byteLength < 11) return null;
+  const view = new DataView(buf);
+  if (view.getUint16(0, true) !== NET_INPUT_MAGIC) return null;
+  const flags = view.getUint8(10);
+  return {
+    seq: view.getUint16(2, true),
+    moveX: view.getInt8(4) / 127,
+    moveZ: view.getInt8(5) / 127,
+    yaw: dequantizeInt16(view.getInt16(6, true), ANGLE_SCALE),
+    pitch: dequantizeInt16(view.getInt16(8, true), ANGLE_SCALE),
+    jumpPressed: (flags & INPUT_FLAG_JUMP_PRESSED) !== 0,
+    jumpHeld: (flags & INPUT_FLAG_JUMP_HELD) !== 0,
+    slidePressed: (flags & INPUT_FLAG_SLIDE_PRESSED) !== 0,
+    sprint: (flags & INPUT_FLAG_SPRINT) !== 0,
+  };
+}
+
+export function encodeBinaryAck(ackTick: number): ArrayBuffer {
+  ackScratchView.setUint16(0, NET_ACK_MAGIC, true);
+  ackScratchView.setUint32(2, ackTick >>> 0, true);
+  return ackScratchBuf.slice(0);
+}
+
+export function decodeBinaryAck(buf: ArrayBuffer): number | null {
+  if (buf.byteLength < 6) return null;
+  const view = new DataView(buf);
+  if (view.getUint16(0, true) !== NET_ACK_MAGIC) return null;
+  return view.getUint32(2, true);
+}
+
+export function applyBinarySnapshotDelta(
+  snapshot: GameSnapshot,
+  decoded: DecodedSnapshotPacket,
+): boolean {
+  if (decoded.tick <= snapshot.tick) return false;
+  const bySlot = new Map<number, PlayerState>();
+  for (const p of Object.values(snapshot.players)) {
+    bySlot.set(p.slotIndex, p);
+  }
+  for (let i = 0; i < decoded.players.length; i++) {
+    const bp = decoded.players[i];
+    const target = bySlot.get(bp.slotIndex);
+    if (!target) continue;
+    target.x = bp.x;
+    target.y = bp.y;
+    target.z = bp.z;
+    target.vx = bp.vx;
+    target.vy = bp.vy;
+    target.vz = bp.vz;
+    target.yaw = bp.yaw;
+    target.pitch = bp.pitch;
+    const f = unpackPlayerFlags(bp.flags);
+    target.grounded = f.grounded;
+    target.sliding = f.sliding;
+    target.sprinting = f.sprinting;
+  }
+  snapshot.tick = decoded.tick;
+  return true;
+}
+

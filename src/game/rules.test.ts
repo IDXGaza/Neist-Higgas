@@ -93,7 +93,12 @@ import { AdaptiveQualityController } from './adaptiveQuality';
 import { PerfProfiler, computePercentile } from './perfProfiler';
 import {
   INTEREST_FULL_RADIUS,
+  applyBinarySnapshotDelta,
+  decodeBinaryAck,
+  decodeBinaryInput,
   decodeBinarySnapshotDelta,
+  encodeBinaryAck,
+  encodeBinaryInput,
   encodeBinarySnapshotDelta,
   packPlayerFlags,
   unpackPlayerFlags,
@@ -3311,9 +3316,12 @@ test('Pass 15: decoy dummy hits opponent with punch knockback, damages safe 15% 
     const { h, fxLog, p1 } = mkHost();
     const safe = h.snapshot.safes.p2;
     safe.enclosureBroken = true;
+    safe.enclosureHp = 0;
+    safe.enclosureRepairTimer = 35;
     safe.shieldTimer = 0;
     safe.securityLockStage = 0;
     safe.hp = safe.maxHp;
+    (h as unknown as { rebuildDynamicCollisionWorld: () => void }).rebuildDynamicCollisionWorld();
     const expectedDmg = Math.max(1, Math.round(safe.maxHp * 0.15));
     // Place p1 4.0m directly in front of p2's safe looking straight at it
     const toSafeX = safe.x - (safe.x + 4.0);
@@ -3501,6 +3509,135 @@ test('Pass 16: PerfProfiler percentiles and MAX_ACTIVE_RAGDOLLS cap', () => {
   prof.dispose();
 
   assert.equal(MAX_ACTIVE_RAGDOLLS, 4);
+});
+
+test('Optimization pass: binary input (11B), ACK (6B), and client delta reconstruction', () => {
+  const sample = {
+    seq: 421,
+    moveX: -0.75,
+    moveZ: 1.0,
+    yaw: 1.23,
+    pitch: -0.45,
+    jumpPressed: true,
+    jumpHeld: true,
+    slidePressed: false,
+    sprint: true,
+  };
+  const encodedInput = encodeBinaryInput(sample);
+  assert.equal(encodedInput.byteLength, 11);
+  const decodedInput = decodeBinaryInput(encodedInput);
+  assert.ok(decodedInput);
+  assert.equal(decodedInput.seq, 421);
+  assert.ok(Math.abs(decodedInput.moveX - sample.moveX) < 0.02);
+  assert.ok(Math.abs(decodedInput.moveZ - sample.moveZ) < 0.02);
+  assert.ok(Math.abs(decodedInput.yaw - sample.yaw) < 0.001);
+  assert.ok(Math.abs(decodedInput.pitch - sample.pitch) < 0.001);
+  assert.equal(decodedInput.jumpPressed, true);
+  assert.equal(decodedInput.jumpHeld, true);
+  assert.equal(decodedInput.slidePressed, false);
+  assert.equal(decodedInput.sprint, true);
+
+  const ackBuf = encodeBinaryAck(123456);
+  assert.equal(ackBuf.byteLength, 6);
+  assert.equal(decodeBinaryAck(ackBuf), 123456);
+
+  const baseSnap = {
+    tick: 10,
+    players: {
+      p0: {
+        id: 'p0',
+        slotIndex: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        yaw: 0,
+        pitch: 0,
+        grounded: true,
+        sliding: false,
+        sprinting: false,
+        ragdollTimer: 0,
+        carryingLoot: false,
+        shieldTimer: 0,
+        ultimateActiveTimer: 0,
+      },
+    },
+  } as unknown as import('../types/game').GameSnapshot;
+
+  const nextSnap = structuredClone(baseSnap);
+  nextSnap.tick = 12;
+  nextSnap.players.p0.x = 12.5;
+  nextSnap.players.p0.z = -4.25;
+  nextSnap.players.p0.sprinting = true;
+  const pkt = encodeBinarySnapshotDelta(nextSnap, { x: 0, z: 0 }, null, 10);
+  const decoded = decodeBinarySnapshotDelta(pkt.bytes);
+  assert.ok(decoded);
+  const applied = applyBinarySnapshotDelta(baseSnap, decoded);
+  assert.equal(applied, true);
+  assert.equal(baseSnap.tick, 12);
+  assert.ok(Math.abs(baseSnap.players.p0.x - 12.5) < 0.02);
+  assert.ok(Math.abs(baseSnap.players.p0.z - (-4.25)) < 0.02);
+  assert.equal(baseSnap.players.p0.sprinting, true);
+  // Stale tick rejected
+  assert.equal(applyBinarySnapshotDelta(baseSnap, decoded), false);
+});
+
+test('120 FPS adaptive stability on 60Hz displays and safe enclosure hit reliability', () => {
+  // 1. AdaptiveQualityController with targetFps=120 must NOT falsely downgrade on steady 60Hz frames (16.67ms)
+  const aq = new AdaptiveQualityController('high', 120);
+  for (let i = 0; i < 300; i++) {
+    const ev = aq.recordFrame(16.67, 1 / 60);
+    assert.equal(ev, null, 'Steady 60Hz frames must not trigger false adaptive downgrade when fpsCap=120');
+  }
+  assert.equal(aq.state.renderScale, 1.0);
+  assert.equal(aq.state.bloomEnabled, true);
+
+  // 2. Real slow frames (<40fps, 28ms) still downgrade smoothly
+  let downgraded = false;
+  for (let i = 0; i < 80; i++) {
+    if (aq.recordFrame(28, 0.028)) downgraded = true;
+  }
+  assert.equal(downgraded, true, 'Sustained slow frames must trigger adaptive step-down');
+
+  // 3. Punching intact enclosure crate from on top (y = safe.y + 2.8) works and places FX outside
+  const fxLog: import('../types/game').ComicEffectEvent[] = [];
+  const host = new MatchHostSimulation(
+    [
+      { id: 'p1', name: 'P1', skinId: 'char_1', trophyId: 'trophy_gold', isHost: true, isBot: false, slotIndex: 0, isReady: true },
+      { id: 'p2', name: 'P2', skinId: 'char_2', trophyId: 'trophy_duck', isHost: false, isBot: true, slotIndex: 1, isReady: true },
+    ],
+    { ...DEFAULT_ROOM_SETTINGS, fillWithBots: false, trainingMode: true, botBehavior: 'stand' },
+    { onFx: (fx) => fxLog.push(fx), onMatchEnd: () => {} },
+  );
+  host.snapshot.matchPhase = 'playing';
+  const p1 = host.snapshot.players.p1;
+  const s2 = host.snapshot.safes.p2;
+  s2.enclosureBroken = false;
+  s2.enclosureHp = SAFE_ENCLOSURE_CONFIG.maxHp;
+  s2.shieldTimer = 0;
+  p1.x = s2.x + 2.75;
+  p1.z = s2.z;
+  p1.y = s2.y + 2.8;
+  p1.punchCooldown = 0;
+  host.handlePunchOrGrab('p1', Math.PI * 0.5, -0.4, false);
+  assert.equal(s2.enclosureHp, SAFE_ENCLOSURE_CONFIG.maxHp - SAFE_ENCLOSURE_CONFIG.barePunchDamage);
+  assert.equal(s2.hp, s2.maxHp, 'Safe HP stays protected while crate is intact');
+  const hpFx = fxLog.find((fx) => fx.kind === 'text' && fx.text?.includes('HP'));
+  assert.ok(hpFx && hpFx.x > s2.x + SAFE_ENCLOSURE_CONFIG.halfExtent, 'Crate HP popup spawns on outer face toward attacker');
+
+  // 4. Decoy hitting closed safe with intact crate damages the crate, NOT the inner safe
+  const hpBeforeDecoy = s2.enclosureHp;
+  p1.x = s2.x + 4.0;
+  p1.y = s2.y;
+  p1.z = s2.z;
+  p1.yaw = Math.PI * 0.5;
+  p1.heldItem = 'decoy_dummy';
+  host.handleUseItem('p1', p1.yaw, 0, false);
+  for (let i = 0; i < 40; i++) host.step(0.05);
+  assert.ok(s2.enclosureHp < hpBeforeDecoy, 'Decoy must damage intact enclosure crate');
+  assert.equal(s2.hp, s2.maxHp, 'Decoy must not bypass intact enclosure crate to hit inner safe');
 });
 
 

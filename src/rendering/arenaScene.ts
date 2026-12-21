@@ -224,13 +224,17 @@ interface ComicPopup3D {
 }
 
 interface Particle3D {
-  mesh: THREE.Mesh;
   active: boolean;
   life: number;
   maxLife: number;
+  x: number;
+  y: number;
+  z: number;
   vx: number;
   vy: number;
   vz: number;
+  rx: number;
+  rz: number;
   gravity: number;
   rotSpeedX: number;
   rotSpeedZ: number;
@@ -238,16 +242,24 @@ interface Particle3D {
 }
 
 interface DebrisChunk3D {
-  mesh: THREE.Mesh;
   active: boolean;
+  isSteel: boolean;
+  poolIndex: number;
   life: number;
   maxLife: number;
+  x: number;
+  y: number;
+  z: number;
   vx: number;
   vy: number;
   vz: number;
+  rx: number;
+  ry: number;
+  rz: number;
   rotVx: number;
   rotVy: number;
   rotVz: number;
+  scale: number;
   halfH: number;
 }
 
@@ -320,7 +332,14 @@ export class ArenaSceneRenderer {
 
   private comicPopups: ComicPopup3D[] = [];
   private particlePool: Particle3D[] = [];
+  private particleMesh: THREE.InstancedMesh | null = null;
+  private particleCursor = 0;
   private debrisPool: DebrisChunk3D[] = [];
+  private debrisPlankMesh: THREE.InstancedMesh | null = null;
+  private debrisBraceMesh: THREE.InstancedMesh | null = null;
+  private debrisCursor = 0;
+  private fxDummy = new THREE.Object3D();
+  private fxColor = new THREE.Color();
   private debugCollisionGroup = new THREE.Group();
   private debugSafeBoxes = new Map<string, { wire: THREE.LineSegments; wasBroken: boolean }>();
 
@@ -342,8 +361,35 @@ export class ArenaSceneRenderer {
   private halftoneTex: THREE.Texture | null = null;
 
   private ragdollWorld = new RagdollPhysicsWorld();
-  private brineVisuals = new Map<string, { group: THREE.Group; bubbles: THREE.Mesh[] }>();
-  private coneVisuals = new Map<string, THREE.Group>();
+  private brineVisuals = new Map<string, { group: THREE.Group; bubbles: THREE.Mesh[]; puddleGeo: THREE.BufferGeometry; rimGeo: THREE.BufferGeometry }>();
+  private brineBubbleGeo = new THREE.SphereGeometry(0.28, 7, 5);
+  private brineBubbleMat = createMangaToonMaterial({ color: 0xa3e635, halftoneStrength: 0.1 });
+  private brinePuddleMat = new THREE.MeshBasicMaterial({
+    color: 0x22c55e,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  private brineRimMat = new THREE.MeshBasicMaterial({
+    color: 0x84cc16,
+    transparent: true,
+    opacity: 0.72,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  private coneBaseMesh: THREE.InstancedMesh | null = null;
+  private coneBodyMesh: THREE.InstancedMesh | null = null;
+  private coneStripeMesh: THREE.InstancedMesh | null = null;
+  private activeDropsSet = new Set<string>();
+  private activeHazardsSet = new Set<string>();
+  private activeBrineSet = new Set<string>();
+  private activeTelegraphsSet = new Set<string>();
+  private activeEffectsSet = new Set<string>();
+  private activeConeTrapsSet = new Set<string>();
+  private activeAbEffectsSet = new Set<string>();
+  private activeItemEffectsSet = new Set<string>();
+  private activePicklesSet = new Set<string>();
   private coneTrapVisuals = new Map<string, THREE.Group>();
   private abilityEffectVisuals = new Map<
     string,
@@ -384,9 +430,9 @@ export class ArenaSceneRenderer {
   private sunLight: THREE.DirectionalLight | null = null;
   private envTex: THREE.Texture | null = null;
   private graphicsPreset: GraphicsPreset = 'high';
-  private adaptiveQuality = new AdaptiveQualityController('high', 60);
+  private adaptiveQuality = new AdaptiveQualityController('high', 120);
   private autoQualityEnabled = true;
-  private fpsCap: FpsCapOption = 60;
+  private fpsCap: FpsCapOption = 120;
   private batterySaver = false;
   private paused = false;
   private tabHidden = false;
@@ -482,6 +528,7 @@ export class ArenaSceneRenderer {
       powerPreference: 'high-performance',
     });
     this.renderer.autoClear = false;
+    this.renderer.setClearColor(0x000000, 1);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.04;
@@ -491,6 +538,8 @@ export class ArenaSceneRenderer {
     this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = true;
+    this.renderer.shadowMap.needsUpdate = true;
 
     const w = Math.max(1, container.clientWidth || window.innerWidth);
     const h = Math.max(1, container.clientHeight || window.innerHeight);
@@ -573,12 +622,7 @@ export class ArenaSceneRenderer {
     (window as unknown as { __SAFE_SNATCHERS_DIAG__?: () => unknown }).__SAFE_SNATCHERS_DIAG__ = () =>
       this.getMapDiagnostics();
     (window as unknown as { __SAFE_SNATCHERS_PERF__?: unknown }).__SAFE_SNATCHERS_PERF__ = {
-      getSnapshot: () =>
-        sharedPerfProfiler.getSnapshot(
-          this.graphicsPreset,
-          this.currentRenderScale,
-          this.sunLight?.castShadow ? this.sunLight.shadow.mapSize.x : 0,
-        ),
+      getSnapshot: () => this.getPerfSnapshot(),
       runBenchmark: (opts?: { durationSec?: number; frames?: number; presets?: GraphicsPreset[] }) =>
         this.runPerfBenchmark(opts),
       captureAllViewpoints: () => this.captureAllViewpointsData(),
@@ -629,7 +673,7 @@ export class ArenaSceneRenderer {
     pmrem.dispose();
     const w = Math.max(1, this.container.clientWidth || window.innerWidth);
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.postFx?.setSize(w, h, this.currentDpr);
+    this.postFx?.setSize(w, h, this.currentDpr, this.currentRenderScale);
   };
 
   private handleResize = () => {
@@ -647,8 +691,9 @@ export class ArenaSceneRenderer {
     }
     this.fpOverlay.setAspect(aspect);
     this.renderer.setSize(w, h);
-    this.postFx?.setSize(w, h, this.currentDpr);
+    this.postFx?.setSize(w, h, this.currentDpr, this.currentRenderScale);
     this.postFx?.setCameraParams(this.camera.near, this.camera.far);
+    this.renderer.shadowMap.needsUpdate = true;
   };
 
   private setupLighting(): void {
@@ -713,9 +758,17 @@ export class ArenaSceneRenderer {
     const maxDpr = this.isSoftwareGl
       ? 1
       : Math.min(window.devicePixelRatio, cfg.maxDpr);
-    this.currentDpr = maxDpr * this.currentRenderScale;
-    this.renderer.setPixelRatio(this.currentDpr);
-    this.handleResize();
+    const dprChanged = Math.abs(maxDpr - this.currentDpr) > 0.02;
+    this.currentDpr = maxDpr;
+    if (dprChanged) {
+      this.renderer.setPixelRatio(this.currentDpr);
+      this.handleResize();
+    } else {
+      const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+      const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+      this.postFx?.setSize(w, h, this.currentDpr, this.currentRenderScale);
+    }
+    this.renderer.shadowMap.needsUpdate = true;
   }
 
   public setAutoQuality(enabled: boolean): void {
@@ -767,12 +820,12 @@ export class ArenaSceneRenderer {
   private applyAdaptiveQualityState(): void {
     const s = this.adaptiveQuality.state;
     const cfg = MAP_CONFIG.graphicsPresets[this.graphicsPreset];
-    if (Math.abs(s.renderScale - this.currentRenderScale) > 0.005) {
+    if (Math.abs(s.renderScale - this.currentRenderScale) > 0.04) {
       this.currentRenderScale = s.renderScale;
-      const baseDpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, cfg.maxDpr);
-      this.currentDpr = Math.max(0.6, baseDpr * this.currentRenderScale);
-      this.renderer.setPixelRatio(this.currentDpr);
-      this.handleResize();
+      const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+      const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+      // Scale offscreen postFx render targets without resizing/wiping the main <canvas>
+      this.postFx?.setSize(w, h, this.currentDpr, this.currentRenderScale);
     }
     if (this.sunLight) {
       const shadowsOn = cfg.enableShadows && s.shadowsEnabled;
@@ -783,6 +836,7 @@ export class ArenaSceneRenderer {
         this.sunLight.shadow.map?.dispose();
         this.sunLight.shadow.map = null;
         this.sunLight.shadow.needsUpdate = true;
+        this.renderer.shadowMap.needsUpdate = true;
       }
     }
     this.postFx?.setAdaptiveFlags(s.bloomEnabled, s.edgeEnabled);
@@ -847,7 +901,7 @@ export class ArenaSceneRenderer {
       loadTimeMs: this.mapBuildMs,
       fps: Math.round(this.currentFps),
       avgFrameMs: Number(this.avgFrameMs.toFixed(1)),
-      dpr: Number(this.currentDpr.toFixed(2)),
+      dpr: Number((this.currentDpr * this.currentRenderScale).toFixed(2)),
       graphicsPreset: this.graphicsPreset,
       vFovDeg: Number(this.camera.fov.toFixed(2)),
       hFovDeg: Number(this.currentFov.toFixed(1)),
@@ -889,6 +943,7 @@ export class ArenaSceneRenderer {
     this.camera.updateMatrixWorld();
     this.refreshSafeGlowOcclusion();
     this.cityArena.update(0.016, this.elapsed, this.camera, focus);
+    this.renderer.shadowMap.needsUpdate = true;
     this.renderer.clear();
     this.postFx.render(this.renderer, this.scene, this.camera);
     this.mainDrawCalls = this.postFx.getLastSceneCalls() || this.renderer.info.render.calls;
@@ -901,49 +956,54 @@ export class ArenaSceneRenderer {
 
   private isSafeOccludedFromCamera(safe: SafeState): boolean {
     const camP = this.camera.position;
-    const distCam = Math.hypot(safe.x - camP.x, safe.z - camP.z);
-    if (distCam <= 3.5) return false;
     const dx = safe.x - camP.x;
-    const dy = safe.y + 1.2 - camP.y;
     const dz = safe.z - camP.z;
-    for (const box of STATIC_COLLISION_WORLD.boxes) {
-      if (box.id.startsWith('safe_')) continue;
+    if (dx * dx + dz * dz <= 12.25) return false;
+    const dy = safe.y + 1.2 - camP.y;
+    const boxes = STATIC_COLLISION_WORLD.boxes;
+    const absDx = Math.abs(dx) < 1e-6;
+    const absDy = Math.abs(dy) < 1e-6;
+    const absDz = Math.abs(dz) < 1e-6;
+    const invDx = absDx ? 0 : 1 / dx;
+    const invDy = absDy ? 0 : 1 / dy;
+    const invDz = absDz ? 0 : 1 / dz;
+    for (let i = 0; i < boxes.length; i++) {
+      const box = boxes[i];
       if (box.topY < 1.5 || box.baseY > 3.2) continue;
-      const minX = box.minX;
-      const maxX = box.maxX;
-      const minZ = box.minZ;
-      const maxZ = box.maxZ;
+      if (box.id.charCodeAt(0) === 115 && box.id.startsWith('safe_')) continue;
       let t0 = 0;
       let t1 = 1;
-      const axes: Array<[number, number, number, number]> = [
-        [camP.x, dx, minX, maxX],
-        [camP.y, dy, box.baseY, box.topY],
-        [camP.z, dz, minZ, maxZ],
-      ];
-      let hit = true;
-      for (const [o, d, bmin, bmax] of axes) {
-        if (Math.abs(d) < 1e-6) {
-          if (o < bmin || o > bmax) {
-            hit = false;
-            break;
-          }
-        } else {
-          let ta = (bmin - o) / d;
-          let tb = (bmax - o) / d;
-          if (ta > tb) {
-            const tmp = ta;
-            ta = tb;
-            tb = tmp;
-          }
-          t0 = Math.max(t0, ta);
-          t1 = Math.min(t1, tb);
-          if (t0 > t1) {
-            hit = false;
-            break;
-          }
-        }
+      if (absDx) {
+        if (camP.x < box.minX || camP.x > box.maxX) continue;
+      } else {
+        let ta = (box.minX - camP.x) * invDx;
+        let tb = (box.maxX - camP.x) * invDx;
+        if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+        if (ta > t0) t0 = ta;
+        if (tb < t1) t1 = tb;
+        if (t0 > t1) continue;
       }
-      if (hit && t0 > 0.02 && t0 < 0.96) return true;
+      if (absDy) {
+        if (camP.y < box.baseY || camP.y > box.topY) continue;
+      } else {
+        let ta = (box.baseY - camP.y) * invDy;
+        let tb = (box.topY - camP.y) * invDy;
+        if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+        if (ta > t0) t0 = ta;
+        if (tb < t1) t1 = tb;
+        if (t0 > t1) continue;
+      }
+      if (absDz) {
+        if (camP.z < box.minZ || camP.z > box.maxZ) continue;
+      } else {
+        let ta = (box.minZ - camP.z) * invDz;
+        let tb = (box.maxZ - camP.z) * invDz;
+        if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+        if (ta > t0) t0 = ta;
+        if (tb < t1) t1 = tb;
+        if (t0 > t1) continue;
+      }
+      if (t0 > 0.02 && t0 < 0.96) return true;
     }
     return false;
   }
@@ -1677,54 +1737,116 @@ export class ArenaSceneRenderer {
   }
 
   private initParticlePool(): void {
-    const geo = new THREE.BoxGeometry(0.28, 0.28, 0.28);
-    for (let i = 0; i < 64; i++) {
-      const mat = createMangaToonMaterial({ color: 0xf8fafc, transparent: true, opacity: 0.9 });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.visible = false;
-      this.scene.add(mesh);
+    const MAX_PARTICLES = 64;
+    const pGeo = new THREE.BoxGeometry(0.28, 0.28, 0.28);
+    const pMat = createMangaToonMaterial({ color: 0xffffff, halftoneStrength: 0 });
+    const pMesh = new THREE.InstancedMesh(pGeo, pMat, MAX_PARTICLES);
+    pMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    pMesh.frustumCulled = false;
+    pMesh.visible = false;
+    this.fxDummy.scale.setScalar(0);
+    this.fxDummy.updateMatrix();
+    this.fxColor.setHex(0xffffff);
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      pMesh.setMatrixAt(i, this.fxDummy.matrix);
+      pMesh.setColorAt(i, this.fxColor);
       this.particlePool.push({
-        mesh,
         active: false,
         life: 0,
         maxLife: 0.45,
+        x: 0,
+        y: -100,
+        z: 0,
         vx: 0,
         vy: 0,
         vz: 0,
+        rx: 0,
+        rz: 0,
         gravity: 0,
         rotSpeedX: 0,
         rotSpeedZ: 0,
         baseScale: 1,
       });
     }
+    pMesh.instanceMatrix.needsUpdate = true;
+    if (pMesh.instanceColor) pMesh.instanceColor.needsUpdate = true;
+    this.scene.add(pMesh);
+    this.particleMesh = pMesh;
 
-    // Physical rigid-bounce debris chunk pool for shattered safe enclosure boxes
+    // Instanced debris chunk pool (16 steel braces + 48 wood planks -> 2 draw calls total)
     const plankGeo = new THREE.BoxGeometry(0.75, 0.28, 0.36);
     const braceGeo = new THREE.BoxGeometry(0.42, 0.42, 0.42);
+    const dMat = createMangaToonMaterial({ color: 0xffffff, halftoneStrength: 0 });
+    const plankMesh = new THREE.InstancedMesh(plankGeo, dMat, 48);
+    const braceMesh = new THREE.InstancedMesh(braceGeo, dMat, 16);
+    plankMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    braceMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    plankMesh.frustumCulled = false;
+    braceMesh.frustumCulled = false;
+    plankMesh.visible = false;
+    braceMesh.visible = false;
+    let pIdx = 0;
+    let bIdx = 0;
     for (let i = 0; i < 64; i++) {
       const isSteel = i % 4 === 0;
-      const mat = createMangaToonMaterial({
-        color: isSteel ? 0x334155 : i % 2 === 0 ? 0xd97706 : 0xb45309,
-        transparent: true,
-        opacity: 1.0,
-      });
-      const mesh = new THREE.Mesh(isSteel ? braceGeo : plankGeo, mat);
-      mesh.visible = false;
-      this.scene.add(mesh);
+      const poolIndex = isSteel ? bIdx++ : pIdx++;
+      const col = isSteel ? 0x334155 : i % 2 === 0 ? 0xd97706 : 0xb45309;
+      this.fxColor.setHex(col);
+      if (isSteel) {
+        braceMesh.setMatrixAt(poolIndex, this.fxDummy.matrix);
+        braceMesh.setColorAt(poolIndex, this.fxColor);
+      } else {
+        plankMesh.setMatrixAt(poolIndex, this.fxDummy.matrix);
+        plankMesh.setColorAt(poolIndex, this.fxColor);
+      }
       this.debrisPool.push({
-        mesh,
         active: false,
+        isSteel,
+        poolIndex,
         life: 0,
         maxLife: 2.2,
+        x: 0,
+        y: -100,
+        z: 0,
         vx: 0,
         vy: 0,
         vz: 0,
+        rx: 0,
+        ry: 0,
+        rz: 0,
         rotVx: 0,
         rotVy: 0,
         rotVz: 0,
+        scale: 1,
         halfH: isSteel ? 0.21 : 0.14,
       });
     }
+    plankMesh.instanceMatrix.needsUpdate = true;
+    braceMesh.instanceMatrix.needsUpdate = true;
+    if (plankMesh.instanceColor) plankMesh.instanceColor.needsUpdate = true;
+    if (braceMesh.instanceColor) braceMesh.instanceColor.needsUpdate = true;
+    this.scene.add(plankMesh);
+    this.scene.add(braceMesh);
+    this.debrisPlankMesh = plankMesh;
+    this.debrisBraceMesh = braceMesh;
+
+    // Instanced traffic cone pool for Grand Cone-Jurer ultimate (3 DC instead of ~120 DC)
+    const MAX_CONES = 32;
+    const orangeMat = createMangaToonMaterial({ color: 0xf97316, halftoneStrength: 0.18 });
+    const stripeMat = createMangaToonMaterial({ color: 0xf8fafc, halftoneStrength: 0.05 });
+    const cBase = new THREE.InstancedMesh(new THREE.BoxGeometry(1.15, 0.12, 1.15), orangeMat, MAX_CONES);
+    const cBody = new THREE.InstancedMesh(new THREE.ConeGeometry(0.48, 1.45, 8), orangeMat, MAX_CONES);
+    const cStripe = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.24, 0.33, 0.28, 8), stripeMat, MAX_CONES);
+    for (const cm of [cBase, cBody, cStripe]) {
+      cm.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      cm.frustumCulled = false;
+      cm.count = 0;
+      cm.visible = false;
+      this.scene.add(cm);
+    }
+    this.coneBaseMesh = cBase;
+    this.coneBodyMesh = cBody;
+    this.coneStripeMesh = cStripe;
   }
 
   private spawnParticle3D(
@@ -1739,28 +1861,53 @@ export class ArenaSceneRenderer {
     colorHex: number,
     gravity = 0,
   ): void {
-    const slot = this.particlePool.find((d) => !d.active) ?? this.particlePool[0];
+    const pMesh = this.particleMesh;
+    if (!pMesh) return;
+    const cap = Math.max(8, Math.round(this.particlePool.length * this.adaptiveQuality.state.particleCapScale));
+    let idx = -1;
+    for (let k = 0; k < cap; k++) {
+      const candidate = (this.particleCursor + k) % cap;
+      if (!this.particlePool[candidate].active) {
+        idx = candidate;
+        break;
+      }
+    }
+    if (idx < 0) {
+      idx = this.particleCursor % cap;
+    }
+    this.particleCursor = (idx + 1) % cap;
+    const slot = this.particlePool[idx];
     slot.active = true;
     slot.life = life;
     slot.maxLife = life;
+    slot.x = x;
+    slot.y = y;
+    slot.z = z;
     slot.vx = vx;
     slot.vy = vy;
     slot.vz = vz;
+    slot.rx = 0;
+    slot.rz = 0;
     slot.gravity = gravity;
     slot.rotSpeedX = (Math.random() - 0.5) * 10;
     slot.rotSpeedZ = (Math.random() - 0.5) * 10;
     slot.baseScale = scale;
-    slot.mesh.position.set(x, y, z);
-    slot.mesh.scale.setScalar(scale);
-    const mat = slot.mesh.material as THREE.MeshToonMaterial;
-    mat.color.setHex(colorHex);
-    mat.opacity = 0.92;
-    slot.mesh.visible = true;
+    this.fxDummy.position.set(x, y, z);
+    this.fxDummy.rotation.set(0, 0, 0);
+    this.fxDummy.scale.setScalar(scale);
+    this.fxDummy.updateMatrix();
+    pMesh.setMatrixAt(idx, this.fxDummy.matrix);
+    this.fxColor.setHex(colorHex);
+    pMesh.setColorAt(idx, this.fxColor);
+    pMesh.instanceMatrix.needsUpdate = true;
+    if (pMesh.instanceColor) pMesh.instanceColor.needsUpdate = true;
+    pMesh.visible = true;
   }
 
   private spawnCrateShatterChunks(x: number, y: number, z: number): void {
-    for (let i = 0; i < 10; i++) {
-      const ang = (i / 10) * Math.PI * 2 + Math.random() * 0.4;
+    const count = Math.max(4, Math.round(10 * this.adaptiveQuality.state.particleCapScale));
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + Math.random() * 0.4;
       const spd = 2.5 + Math.random() * 3.2;
       this.spawnParticle3D(
         x + (Math.random() - 0.5) * 0.6,
@@ -1779,30 +1926,40 @@ export class ArenaSceneRenderer {
 
   private spawnEnclosureShatterDebris(x: number, y: number, z: number): void {
     const half = SAFE_ENCLOSURE_CONFIG.halfExtent;
-    const count = 20;
+    const count = Math.max(6, Math.round(20 * this.adaptiveQuality.state.particleCapScale));
     for (let i = 0; i < count; i++) {
-      const chunk = this.debrisPool.find((c) => !c.active) ?? this.debrisPool[i % this.debrisPool.length];
+      const idx = this.debrisCursor % this.debrisPool.length;
+      this.debrisCursor = (this.debrisCursor + 1) % this.debrisPool.length;
+      const chunk = this.debrisPool[idx];
       const ang = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.28;
       const edgeR = half * (0.6 + Math.random() * 0.4);
       const speed = 5.5 + Math.random() * 6.5;
       chunk.active = true;
       chunk.life = 2.1 + Math.random() * 0.6;
       chunk.maxLife = chunk.life;
+      chunk.x = x + Math.cos(ang) * edgeR;
+      chunk.y = y + 0.6 + Math.random() * 2.0;
+      chunk.z = z + Math.sin(ang) * edgeR;
       chunk.vx = Math.cos(ang) * speed;
       chunk.vy = 4.8 + Math.random() * 6.0;
       chunk.vz = Math.sin(ang) * speed;
+      chunk.rx = Math.random() * 3;
+      chunk.ry = Math.random() * 3;
+      chunk.rz = Math.random() * 3;
       chunk.rotVx = (Math.random() - 0.5) * 14;
       chunk.rotVy = (Math.random() - 0.5) * 14;
       chunk.rotVz = (Math.random() - 0.5) * 14;
-      chunk.mesh.position.set(
-        x + Math.cos(ang) * edgeR,
-        y + 0.6 + Math.random() * 2.0,
-        z + Math.sin(ang) * edgeR,
-      );
-      chunk.mesh.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
-      chunk.mesh.scale.setScalar(0.85 + Math.random() * 0.55);
-      (chunk.mesh.material as THREE.MeshToonMaterial).opacity = 1.0;
-      chunk.mesh.visible = true;
+      chunk.scale = 0.85 + Math.random() * 0.55;
+      this.fxDummy.position.set(chunk.x, chunk.y, chunk.z);
+      this.fxDummy.rotation.set(chunk.rx, chunk.ry, chunk.rz);
+      this.fxDummy.scale.setScalar(chunk.scale);
+      this.fxDummy.updateMatrix();
+      const target = chunk.isSteel ? this.debrisBraceMesh : this.debrisPlankMesh;
+      if (target) {
+        target.setMatrixAt(chunk.poolIndex, this.fxDummy.matrix);
+        target.instanceMatrix.needsUpdate = true;
+        target.visible = true;
+      }
     }
   }
 
@@ -1968,11 +2125,16 @@ export class ArenaSceneRenderer {
     for (const hp of this.homingPickleVisuals.values()) this.scene.remove(hp);
     this.homingPickleVisuals.clear();
 
-    for (const bz of this.brineVisuals.values()) this.scene.remove(bz.group);
+    for (const bz of this.brineVisuals.values()) {
+      this.scene.remove(bz.group);
+      bz.puddleGeo.dispose();
+      bz.rimGeo.dispose();
+    }
     this.brineVisuals.clear();
 
-    for (const cn of this.coneVisuals.values()) this.scene.remove(cn);
-    this.coneVisuals.clear();
+    if (this.coneBaseMesh) { this.coneBaseMesh.count = 0; this.coneBaseMesh.visible = false; }
+    if (this.coneBodyMesh) { this.coneBodyMesh.count = 0; this.coneBodyMesh.visible = false; }
+    if (this.coneStripeMesh) { this.coneStripeMesh.count = 0; this.coneStripeMesh.visible = false; }
 
     for (const ct of this.coneTrapVisuals.values()) this.scene.remove(ct);
     this.coneTrapVisuals.clear();
@@ -2041,12 +2203,19 @@ export class ArenaSceneRenderer {
       }
     }
 
-    const activeIndices =
-      snap.activeVaultIndices ?? Object.values(snap.safes).map((s) => s.slotIndex + 1);
     const mySafe = snap.safes[this.myId];
-    this.cityArena.setActiveVaults(activeIndices, mySafe?.slotIndex ?? null);
+    if (snap.activeVaultIndices) {
+      this.cityArena.setActiveVaults(snap.activeVaultIndices, mySafe?.slotIndex ?? null);
+    } else {
+      const idxList: number[] = [];
+      for (const ownerId in snap.safes) {
+        idxList.push(snap.safes[ownerId].slotIndex + 1);
+      }
+      this.cityArena.setActiveVaults(idxList, mySafe?.slotIndex ?? null);
+    }
 
-    for (const safe of Object.values(snap.safes)) {
+    for (const ownerId in snap.safes) {
+      const safe = snap.safes[ownerId];
       const isMine = safe.ownerId === this.myId;
       const accentHex = isMine ? '#22c55e' : ZONE_COLORS[safe.slotIndex % ZONE_COLORS.length];
 
@@ -2083,7 +2252,9 @@ export class ArenaSceneRenderer {
       ev.wasBroken = broken;
 
       ev.model.root.position.set(safe.x, safe.y, safe.z);
-      ev.model.root.rotation.y = Math.atan2(-safe.x, -safe.z);
+      // Snap square crate rotation to 90-degree multiples so visuals match the axis-aligned hitbox 1:1
+      ev.model.root.rotation.y =
+        Math.round(Math.atan2(-safe.x, -safe.z) / (Math.PI * 0.5)) * (Math.PI * 0.5);
       if (ev.repairPopTimer > 0) {
         ev.repairPopTimer = Math.max(0, ev.repairPopTimer - dt);
         const u = 1 - ev.repairPopTimer / 0.45;
@@ -2274,7 +2445,8 @@ export class ArenaSceneRenderer {
     this.itemBoxRingMesh.instanceMatrix.needsUpdate = true;
 
     // 3. Sync 3D Dropped Trophies with tall beam + through-wall highlight within 30u (or owner)
-    const activeDrops = new Set<string>();
+    const activeDrops = this.activeDropsSet;
+    activeDrops.clear();
     for (const drop of snap.droppedLoot) {
       activeDrops.add(drop.id);
       let dv = this.dropVisuals.get(drop.id);
@@ -2322,7 +2494,8 @@ export class ArenaSceneRenderer {
     }
 
     // 4. Sync 3D World Hazards (banana, dynamite, smoke, decoy, ninja clones, glue bottle/puddle)
-    const activeHazards = new Set<string>();
+    const activeHazards = this.activeHazardsSet;
+    activeHazards.clear();
     for (const h of snap.hazards) {
       activeHazards.add(h.id);
       let hv = this.hazardVisuals.get(h.id);
@@ -2463,98 +2636,92 @@ export class ArenaSceneRenderer {
       }
     }
 
-    // 4b. Sync Brine Zones (Giant Jar Mech puddle)
-    const activeBrine = new Set<string>();
+    // 4b. Sync Brine Zones (Giant Jar Mech puddle) with shared materials & proper disposal
+    const activeBrine = this.activeBrineSet;
+    activeBrine.clear();
     for (const bz of snap.brineZones ?? []) {
       activeBrine.add(bz.id);
       let bv = this.brineVisuals.get(bz.id);
       if (!bv) {
         const group = new THREE.Group();
-        const puddleMat = new THREE.MeshBasicMaterial({
-          color: 0x22c55e,
-          transparent: true,
-          opacity: 0.42,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-        });
-        const puddle = new THREE.Mesh(new THREE.CircleGeometry(bz.radius, 28), puddleMat);
+        const puddleGeo = new THREE.CircleGeometry(bz.radius, 24);
+        const puddle = new THREE.Mesh(puddleGeo, this.brinePuddleMat);
         puddle.rotation.x = -Math.PI / 2;
         puddle.position.y = 0.05;
-        const rim = new THREE.Mesh(
-          new THREE.RingGeometry(Math.max(0.2, bz.radius - 0.35), bz.radius, 28),
-          new THREE.MeshBasicMaterial({
-            color: 0x84cc16,
-            transparent: true,
-            opacity: 0.72,
-            side: THREE.DoubleSide,
-            depthWrite: false,
-          }),
-        );
+        const rimGeo = new THREE.RingGeometry(Math.max(0.2, bz.radius - 0.35), bz.radius, 24);
+        const rim = new THREE.Mesh(rimGeo, this.brineRimMat);
         rim.rotation.x = -Math.PI / 2;
         rim.position.y = 0.06;
         group.add(puddle, rim);
 
         const bubbles: THREE.Mesh[] = [];
-        const bMat = createMangaToonMaterial({ color: 0xa3e635, halftoneStrength: 0.1 });
         for (let i = 0; i < 8; i++) {
           const ang = (i / 8) * Math.PI * 2;
           const r = (0.25 + (i % 3) * 0.25) * bz.radius;
-          const bm = new THREE.Mesh(new THREE.SphereGeometry(0.28, 7, 5), bMat);
+          const bm = new THREE.Mesh(this.brineBubbleGeo, this.brineBubbleMat);
           bm.position.set(Math.cos(ang) * r, 0.2, Math.sin(ang) * r);
           group.add(bm);
           bubbles.push(bm);
         }
         group.position.set(bz.x, 0, bz.z);
         this.scene.add(group);
-        bv = { group, bubbles };
+        bv = { group, bubbles, puddleGeo, rimGeo };
         this.brineVisuals.set(bz.id, bv);
       }
-      bv.bubbles.forEach((bm, idx) => {
+      for (let idx = 0; idx < bv.bubbles.length; idx++) {
+        const bm = bv.bubbles[idx];
         const phase = (this.elapsed * 2.2 + idx * 0.37) % 1;
         bm.position.y = 0.12 + phase * 0.9;
         bm.scale.setScalar(0.65 + Math.sin(phase * Math.PI) * 0.65);
-      });
+      }
     }
     for (const [id, bv] of this.brineVisuals.entries()) {
       if (!activeBrine.has(id)) {
         this.scene.remove(bv.group);
+        bv.puddleGeo.dispose();
+        bv.rimGeo.dispose();
         this.brineVisuals.delete(id);
       }
     }
 
-    // 4c. Sync 24 Falling/Landed Traffic Cones (Grand Cone-Jurer ultimate)
-    const activeCones = new Set<string>();
-    for (const cone of snap.coneObstacles ?? []) {
-      activeCones.add(cone.id);
-      let cg = this.coneVisuals.get(cone.id);
-      if (!cg) {
-        cg = new THREE.Group();
-        const orangeMat = createMangaToonMaterial({ color: 0xf97316, halftoneStrength: 0.18 });
-        const stripeMat = createMangaToonMaterial({ color: 0xf8fafc, halftoneStrength: 0.05 });
-        const baseMesh = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.12, 1.15), orangeMat);
-        baseMesh.position.y = 0.06;
-        addInvertedHullOutline(baseMesh, 0.025);
-        const coneMesh = new THREE.Mesh(new THREE.ConeGeometry(0.48, 1.45, 8), orangeMat);
-        coneMesh.position.y = 0.78;
-        addInvertedHullOutline(coneMesh, 0.03);
-        const stripe = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.33, 0.28, 8), stripeMat);
-        stripe.position.y = 0.76;
-        cg.add(baseMesh, coneMesh, stripe);
-        this.scene.add(cg);
-        this.coneVisuals.set(cone.id, cg);
+    // 4c. Sync 24 Falling/Landed Traffic Cones via 3 InstancedMeshes (Grand Cone-Jurer ultimate)
+    if (this.coneBaseMesh && this.coneBodyMesh && this.coneStripeMesh) {
+      const cones = snap.coneObstacles ?? [];
+      let visibleCount = 0;
+      const maxCones = this.coneBaseMesh.instanceMatrix.count;
+      for (let i = 0; i < cones.length && visibleCount < maxCones; i++) {
+        const cone = cones[i];
+        if (cone.spawnDelay > 0) continue;
+        this.fxDummy.rotation.set(0, 0, 0);
+        this.fxDummy.scale.setScalar(1);
+        this.fxDummy.position.set(cone.x, cone.y + 0.06, cone.z);
+        this.fxDummy.updateMatrix();
+        this.coneBaseMesh.setMatrixAt(visibleCount, this.fxDummy.matrix);
+        this.fxDummy.position.set(cone.x, cone.y + 0.78, cone.z);
+        this.fxDummy.updateMatrix();
+        this.coneBodyMesh.setMatrixAt(visibleCount, this.fxDummy.matrix);
+        this.fxDummy.position.set(cone.x, cone.y + 0.76, cone.z);
+        this.fxDummy.updateMatrix();
+        this.coneStripeMesh.setMatrixAt(visibleCount, this.fxDummy.matrix);
+        visibleCount += 1;
       }
-      cg.visible = cone.spawnDelay <= 0;
-      cg.position.set(cone.x, cone.y, cone.z);
-    }
-    for (const [id, cg] of this.coneVisuals.entries()) {
-      if (!activeCones.has(id)) {
-        this.scene.remove(cg);
-        this.coneVisuals.delete(id);
+      this.coneBaseMesh.count = visibleCount;
+      this.coneBodyMesh.count = visibleCount;
+      this.coneStripeMesh.count = visibleCount;
+      const showCones = visibleCount > 0;
+      this.coneBaseMesh.visible = showCones;
+      this.coneBodyMesh.visible = showCones;
+      this.coneStripeMesh.visible = showCones;
+      if (showCones) {
+        this.coneBaseMesh.instanceMatrix.needsUpdate = true;
+        this.coneBodyMesh.instanceMatrix.needsUpdate = true;
+        this.coneStripeMesh.instanceMatrix.needsUpdate = true;
       }
     }
 
     // 4d. Sync 3D Ground Telegraph Rings during 0.6s Ultimate Windup
-    const activeTelegraphs = new Set<string>();
+    const activeTelegraphs = this.activeTelegraphsSet;
+    activeTelegraphs.clear();
     for (const tg of snap.activeTelegraphs ?? []) {
       activeTelegraphs.add(tg.id);
       let group = this.telegraphVisuals.get(tg.id);
@@ -2582,7 +2749,8 @@ export class ArenaSceneRenderer {
     }
 
     // 4e. Sync Instant 3D Ultimate Effects (whirlwind, shockwave, duck cone ray, abduction ring)
-    const activeEffects = new Set<string>();
+    const activeEffects = this.activeEffectsSet;
+    activeEffects.clear();
     for (const ef of snap.activeUltEffects ?? []) {
       activeEffects.add(ef.id);
       let ev = this.ultEffectVisuals.get(ef.id);
@@ -2615,7 +2783,8 @@ export class ArenaSceneRenderer {
     }
 
     // 4f. Sync Wizard Cone Pop Traps
-    const activeConeTraps = new Set<string>();
+    const activeConeTraps = this.activeConeTrapsSet;
+    activeConeTraps.clear();
     for (const trap of snap.coneTraps ?? []) {
       activeConeTraps.add(trap.id);
       let ctg = this.coneTrapVisuals.get(trap.id);
@@ -2639,7 +2808,8 @@ export class ArenaSceneRenderer {
     }
 
     // 4g. Sync Active Character Ability 3D Effects
-    const activeAbEffects = new Set<string>();
+    const activeAbEffects = this.activeAbEffectsSet;
+    activeAbEffects.clear();
     for (const ae of snap.activeAbilityEffects ?? []) {
       activeAbEffects.add(ae.id);
       let aev = this.abilityEffectVisuals.get(ae.id);
@@ -2699,7 +2869,8 @@ export class ArenaSceneRenderer {
     }
 
     // 4g2. Sync Active Tool Use 3D Effects (bat, crowbar, blowtorch, emp, etc.)
-    const activeItemEffects = new Set<string>();
+    const activeItemEffects = this.activeItemEffectsSet;
+    activeItemEffects.clear();
     for (const ie of snap.activeItemEffects ?? []) {
       activeItemEffects.add(ie.id);
       let iev = this.itemEffectVisuals.get(ie.id);
@@ -2753,7 +2924,8 @@ export class ArenaSceneRenderer {
     }
 
     // 4h. Sync Homing Pickles (char_4 ultimate)
-    const activePickles = new Set<string>();
+    const activePickles = this.activePicklesSet;
+    activePickles.clear();
     for (const hp of snap.homingPickles ?? []) {
       activePickles.add(hp.id);
       let pv = this.homingPickleVisuals.get(hp.id);
@@ -4110,7 +4282,7 @@ export class ArenaSceneRenderer {
       ? `${focusedSafeHud.ownerId}:${focusedSafeHud.enclosureBroken ? 1 : 0}:${focusedSafeHud.enclosureHp}:${focusedSafeHud.safeHp}:${focusedSafeHud.isOpen ? 1 : 0}:${focusedSafeHud.securityLockStage}:${Math.round(focusedSafeHud.xPct)}:${Math.round(focusedSafeHud.yPct)}`
       : '';
     const stateKey = `${this.lockedTargetId ?? ''}|${heldItemStatus.itemId ?? ''}|${heldItemStatus.valid}|${heldItemStatus.label}|${edgeArrows.length}|${currentDistrict.name}|${spaceBootsRemaining > 0 ? 1 : 0}|${safeHudKey}`;
-    if (stateKey !== this.lastProjKey || now - this.lastProjEmitTime >= 48) {
+    if (stateKey !== this.lastProjKey || now - this.lastProjEmitTime >= 100) {
       this.lastProjKey = stateKey;
       this.lastProjEmitTime = now;
       this.onHudProjection({
@@ -4143,54 +4315,100 @@ export class ArenaSceneRenderer {
       p.group.position.y += p.vy * dt;
     }
 
-    for (const d of this.particlePool) {
+    let pDirty = false;
+    let pActive = 0;
+    const pMesh = this.particleMesh;
+    for (let i = 0; i < this.particlePool.length; i++) {
+      const d = this.particlePool[i];
       if (!d.active) continue;
       d.life -= dt;
       if (d.life <= 0) {
         d.active = false;
-        d.mesh.visible = false;
+        if (pMesh) {
+          this.fxDummy.scale.setScalar(0);
+          this.fxDummy.updateMatrix();
+          pMesh.setMatrixAt(i, this.fxDummy.matrix);
+          pDirty = true;
+        }
         continue;
       }
+      pActive += 1;
       const t = 1 - d.life / d.maxLife;
       d.vy -= d.gravity * dt;
-      d.mesh.position.x += d.vx * dt;
-      d.mesh.position.y = Math.max(0.08, d.mesh.position.y + d.vy * dt);
-      d.mesh.position.z += d.vz * dt;
-      d.mesh.rotation.x += d.rotSpeedX * dt;
-      d.mesh.rotation.z += d.rotSpeedZ * dt;
-      d.mesh.scale.setScalar(d.baseScale * Math.max(0.15, 1 - t * 0.7));
+      d.x += d.vx * dt;
+      d.y = Math.max(0.08, d.y + d.vy * dt);
+      d.z += d.vz * dt;
+      d.rx += d.rotSpeedX * dt;
+      d.rz += d.rotSpeedZ * dt;
+      if (pMesh) {
+        this.fxDummy.position.set(d.x, d.y, d.z);
+        this.fxDummy.rotation.set(d.rx, 0, d.rz);
+        this.fxDummy.scale.setScalar(d.baseScale * Math.max(0.15, 1 - t * 0.7));
+        this.fxDummy.updateMatrix();
+        pMesh.setMatrixAt(i, this.fxDummy.matrix);
+        pDirty = true;
+      }
+    }
+    if (pMesh) {
+      if (pDirty) pMesh.instanceMatrix.needsUpdate = true;
+      pMesh.visible = pActive > 0;
     }
 
-    for (const c of this.debrisPool) {
+    let plankDirty = false;
+    let braceDirty = false;
+    let plankActive = 0;
+    let braceActive = 0;
+    for (let i = 0; i < this.debrisPool.length; i++) {
+      const c = this.debrisPool[i];
       if (!c.active) continue;
       c.life -= dt;
+      const target = c.isSteel ? this.debrisBraceMesh : this.debrisPlankMesh;
       if (c.life <= 0) {
         c.active = false;
-        c.mesh.visible = false;
+        if (target) {
+          this.fxDummy.scale.setScalar(0);
+          this.fxDummy.updateMatrix();
+          target.setMatrixAt(c.poolIndex, this.fxDummy.matrix);
+          if (c.isSteel) braceDirty = true;
+          else plankDirty = true;
+        }
         continue;
       }
+      if (c.isSteel) braceActive += 1;
+      else plankActive += 1;
       c.vy -= 24 * dt;
-      c.mesh.position.x += c.vx * dt;
-      c.mesh.position.y += c.vy * dt;
-      c.mesh.position.z += c.vz * dt;
-      if (c.mesh.position.y <= c.halfH) {
-        c.mesh.position.y = c.halfH;
-        if (c.vy < -1.2) {
-          c.vy = -c.vy * 0.42;
-        } else {
-          c.vy = 0;
-        }
+      c.x += c.vx * dt;
+      c.y += c.vy * dt;
+      c.z += c.vz * dt;
+      if (c.y <= c.halfH) {
+        c.y = c.halfH;
+        c.vy = c.vy < -1.2 ? -c.vy * 0.42 : 0;
         c.vx *= 0.86;
         c.vz *= 0.86;
         c.rotVx *= 0.84;
         c.rotVz *= 0.84;
       }
-      c.mesh.rotation.x += c.rotVx * dt;
-      c.mesh.rotation.y += c.rotVy * dt;
-      c.mesh.rotation.z += c.rotVz * dt;
-      if (c.life < 0.5) {
-        (c.mesh.material as THREE.MeshToonMaterial).opacity = Math.max(0, c.life / 0.5);
+      c.rx += c.rotVx * dt;
+      c.ry += c.rotVy * dt;
+      c.rz += c.rotVz * dt;
+      if (target) {
+        const fadeScale = c.life < 0.5 ? Math.max(0.01, c.life / 0.5) : 1.0;
+        this.fxDummy.position.set(c.x, c.y, c.z);
+        this.fxDummy.rotation.set(c.rx, c.ry, c.rz);
+        this.fxDummy.scale.setScalar(c.scale * fadeScale);
+        this.fxDummy.updateMatrix();
+        target.setMatrixAt(c.poolIndex, this.fxDummy.matrix);
+        if (c.isSteel) braceDirty = true;
+        else plankDirty = true;
       }
+    }
+    if (this.debrisPlankMesh) {
+      if (plankDirty) this.debrisPlankMesh.instanceMatrix.needsUpdate = true;
+      this.debrisPlankMesh.visible = plankActive > 0;
+    }
+    if (this.debrisBraceMesh) {
+      if (braceDirty) this.debrisBraceMesh.instanceMatrix.needsUpdate = true;
+      this.debrisBraceMesh.visible = braceActive > 0;
     }
   }
 
@@ -4227,8 +4445,9 @@ export class ArenaSceneRenderer {
 
       const now = performance.now();
       const effCap = this.batterySaver ? 30 : this.fpsCap;
-      if (!this.isSoftwareGl && effCap > 0) {
-        const minGap = 1000 / effCap - 1.5;
+      // Only throttle below native refresh (30/45/60); never skip rAF frames on 120/MAX
+      if (!this.isSoftwareGl && effCap > 0 && effCap <= 60) {
+        const minGap = 1000 / effCap - 2.0;
         if (now - this.lastRenderSubmittedAtMs < minGap) {
           this.frameId = requestAnimationFrame(tick);
           return;
@@ -4312,11 +4531,11 @@ export class ArenaSceneRenderer {
         this.sunLight.target.position.set(snapped.targetX, snapped.targetY, snapped.targetZ);
         this.sunLight.position.set(snapped.lightX, snapped.lightY, snapped.lightZ);
         this.sunLight.target.updateMatrixWorld();
+        this.renderer.shadowMap.needsUpdate = true;
       }
 
       const tRen0 = performance.now();
       sharedPerfProfiler.beginGpuTimer();
-      this.renderer.clear();
       this.postFx.render(this.renderer, this.scene, this.camera);
       this.mainDrawCalls = this.postFx.getLastSceneCalls() || this.renderer.info.render.calls;
       this.mainTriangles = this.postFx.getLastSceneTriangles() || this.renderer.info.render.triangles;
@@ -4366,10 +4585,20 @@ export class ArenaSceneRenderer {
     this.stethoscopeWeakOrbMat.dispose();
     this.fpOverlay.dispose();
     this.shieldGeo.dispose();
+    this.brineBubbleGeo.dispose();
+    this.brineBubbleMat.dispose();
+    this.brinePuddleMat.dispose();
+    this.brineRimMat.dispose();
     for (const im of [
       this.itemBoxMainMesh,
       this.itemBoxOutlineMesh,
       this.itemBoxRingMesh,
+      this.particleMesh,
+      this.debrisPlankMesh,
+      this.debrisBraceMesh,
+      this.coneBaseMesh,
+      this.coneBodyMesh,
+      this.coneStripeMesh,
     ]) {
       im?.geometry?.dispose();
       if (im && !Array.isArray(im.material)) im.material?.dispose();

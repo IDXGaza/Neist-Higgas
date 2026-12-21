@@ -14,7 +14,12 @@ import { DEFAULT_ROOM_SETTINGS, formatPlayerName, normalizeSkinId } from '../gam
 import { sharedPerfProfiler } from '../game/perfProfiler';
 import {
   BinaryPlayerPose,
+  applyBinarySnapshotDelta,
+  decodeBinaryAck,
+  decodeBinaryInput,
   decodeBinarySnapshotDelta,
+  encodeBinaryAck,
+  encodeBinaryInput,
   encodeBinarySnapshotDelta,
   estimateSerializedBytes,
   packPlayerFlags,
@@ -51,7 +56,9 @@ export interface NetCallbacks {
 export class PeerMultiplayerManager {
   private peer: Peer | null = null;
   private hostConn: DataConnection | null = null;
+  private hostUnreliableConn: DataConnection | null = null;
   private clientConns = new Map<string, DataConnection>();
+  private clientUnreliableConns = new Map<string, DataConnection>();
   private lobbyPlayers: LobbyPlayer[] = [];
   private settings: RoomSettings = { ...DEFAULT_ROOM_SETTINGS };
   private isHost = false;
@@ -65,8 +72,10 @@ export class PeerMultiplayerManager {
   private clockOffsetMs = 0; // hostNowMs - clientNowMs
   private incomingHostQueue: Array<{ conn: DataConnection; msg: NetMessage }> = [];
   private lastInputSentAtMs = 0;
-  private lastSentPosesByClient = new Map<string, Map<number, BinaryPlayerPose>>();
-  private lastSentTickByClient = new Map<string, number>();
+  private lastClientSnapshot: GameSnapshot | null = null;
+  private lastAckPosesByClient = new Map<string, Map<number, BinaryPlayerPose>>();
+  private lastAckTickByClient = new Map<string, number>();
+  private pendingPosesByClientTick = new Map<string, Map<number, Map<number, BinaryPlayerPose>>>();
 
   constructor(callbacks: NetCallbacks) {
     this.callbacks = callbacks;
@@ -132,9 +141,38 @@ export class PeerMultiplayerManager {
         });
 
         peer.on('connection', (conn) => {
+          const isUnreliable = conn.label === 'unreliable-transforms';
+          if (isUnreliable) {
+            this.clientUnreliableConns.set(conn.peer, conn);
+          }
           conn.on('data', (raw) => {
             sharedPerfProfiler.recordNetRx(estimateSerializedBytes(raw));
             if (raw instanceof ArrayBuffer) {
+              const ackTick = decodeBinaryAck(raw);
+              if (ackTick !== null) {
+                const prevAck = this.lastAckTickByClient.get(conn.peer) ?? 0;
+                if (ackTick > prevAck) {
+                  this.lastAckTickByClient.set(conn.peer, ackTick);
+                  const tickHistory = this.pendingPosesByClientTick.get(conn.peer);
+                  const ackedMap = tickHistory?.get(ackTick);
+                  if (ackedMap) {
+                    this.lastAckPosesByClient.set(conn.peer, ackedMap);
+                    if (tickHistory) {
+                      for (const k of tickHistory.keys()) {
+                        if (k <= ackTick) tickHistory.delete(k);
+                      }
+                    }
+                  }
+                }
+                return;
+              }
+              const binInput = decodeBinaryInput(raw);
+              if (binInput) {
+                this.incomingHostQueue.push({
+                  conn,
+                  msg: { type: 'CLIENT_INPUT', input: binInput },
+                });
+              }
               return;
             }
             const msg = raw as NetMessage;
@@ -155,6 +193,10 @@ export class PeerMultiplayerManager {
             }
           });
           conn.on('close', () => {
+            if (isUnreliable) {
+              this.clientUnreliableConns.delete(conn.peer);
+              return;
+            }
             this.handleClientClosed(conn.peer);
           });
         });
@@ -239,6 +281,35 @@ export class PeerMultiplayerManager {
           this.myId = id;
           const conn = peer.connect(toPeerId(cleaned), { reliable: true });
           this.hostConn = conn;
+          // Secondary unreliable binary channel for high-frequency transforms & inputs
+          const uConn = peer.connect(toPeerId(cleaned), {
+            label: 'unreliable-transforms',
+            reliable: false,
+            serialization: 'binary',
+          });
+          this.hostUnreliableConn = uConn;
+
+          const handleClientBinary = (raw: ArrayBuffer) => {
+            const decoded = decodeBinarySnapshotDelta(raw);
+            if (!decoded || !this.lastClientSnapshot) return;
+            const changed = applyBinarySnapshotDelta(this.lastClientSnapshot, decoded);
+            if (changed) {
+              const ackBytes = encodeBinaryAck(decoded.tick);
+              const ackTarget = uConn.open ? uConn : conn;
+              if (ackTarget.open) {
+                sharedPerfProfiler.recordNetTx(ackBytes.byteLength);
+                ackTarget.send(ackBytes);
+              }
+              this.callbacks.onSnapshot(this.lastClientSnapshot);
+            }
+          };
+
+          uConn.on('data', (raw) => {
+            sharedPerfProfiler.recordNetRx(estimateSerializedBytes(raw));
+            if (raw instanceof ArrayBuffer) {
+              handleClientBinary(raw);
+            }
+          });
 
           conn.on('open', () => {
             conn.send({ type: 'HELLO', profile } satisfies NetMessage);
@@ -247,7 +318,7 @@ export class PeerMultiplayerManager {
           conn.on('data', (raw) => {
             sharedPerfProfiler.recordNetRx(estimateSerializedBytes(raw));
             if (raw instanceof ArrayBuffer) {
-              decodeBinarySnapshotDelta(raw);
+              handleClientBinary(raw);
               return;
             }
             const msg = raw as NetMessage;
@@ -442,9 +513,12 @@ export class PeerMultiplayerManager {
         return;
       }
       this.lastInputSentAtMs = now;
-      const msg: NetMessage = { type: 'CLIENT_INPUT', input };
-      sharedPerfProfiler.recordNetTx(estimateSerializedBytes(msg));
-      this.hostConn.send(msg);
+      const bytes = encodeBinaryInput(input);
+      const target = this.hostUnreliableConn && this.hostUnreliableConn.open
+        ? this.hostUnreliableConn
+        : this.hostConn;
+      sharedPerfProfiler.recordNetTx(bytes.byteLength);
+      target.send(bytes);
     }
   }
 
@@ -601,11 +675,13 @@ export class PeerMultiplayerManager {
   private handleClientIncoming(msg: NetMessage): void {
     if (msg.type === 'START_MATCH') {
       this.matchStarted = true;
+      this.lastClientSnapshot = msg.snapshot;
       if (typeof msg.snapshot.hostNowMs === 'number') {
         this.clockOffsetMs = msg.snapshot.hostNowMs - Date.now();
       }
       this.callbacks.onMatchStart(msg.snapshot, this.myId);
     } else if (msg.type === 'STATE_SNAPSHOT') {
+      this.lastClientSnapshot = msg.snapshot;
       if (typeof msg.snapshot.hostNowMs === 'number') {
         const sample = msg.snapshot.hostNowMs - Date.now();
         this.clockOffsetMs = this.clockOffsetMs === 0 ? sample : this.clockOffsetMs * 0.8 + sample * 0.2;
@@ -624,6 +700,10 @@ export class PeerMultiplayerManager {
 
   private handleClientClosed(peerId: string): void {
     this.clientConns.delete(peerId);
+    this.clientUnreliableConns.delete(peerId);
+    this.lastAckPosesByClient.delete(peerId);
+    this.lastAckTickByClient.delete(peerId);
+    this.pendingPosesByClientTick.delete(peerId);
     this.lobbyPlayers = this.lobbyPlayers.filter((p) => p.id !== peerId);
     if (this.hostSim) {
       this.hostSim.handleClientDisconnect(peerId);
@@ -703,21 +783,31 @@ export class PeerMultiplayerManager {
       if (this.broadcastAccum >= 0.05) {
         this.broadcastAccum = 0;
         const snap = this.hostSim.snapshot;
-        // Broadcast compact binary delta snapshot per client with 80u interest management
+        // Broadcast compact binary delta snapshot over unreliable channel against last ACKed tick
         if (this.clientConns.size > 0) {
+          const playersRecord = snap.players;
+          const playerIds = Object.keys(playersRecord);
           for (const [cid, conn] of this.clientConns.entries()) {
-            if (!conn.open) continue;
-            const obs = snap.players[cid];
-            const prevMap = this.lastSentPosesByClient.get(cid) ?? null;
-            const baseTick = this.lastSentTickByClient.get(cid) ?? 0;
+            const uConn = this.clientUnreliableConns.get(cid);
+            const targetConn = uConn && uConn.open ? uConn : conn;
+            if (!targetConn.open) continue;
+            const obs = playersRecord[cid];
+            const prevMap = this.lastAckPosesByClient.get(cid) ?? null;
+            const baseTick = this.lastAckTickByClient.get(cid) ?? 0;
             const pkt = encodeBinarySnapshotDelta(snap, obs ?? null, prevMap, baseTick);
             sharedPerfProfiler.recordNetTx(pkt.bytes.byteLength);
-            conn.send(pkt.bytes);
-            this.lastSentTickByClient.set(cid, snap.tick);
-            // Update baseline pose map for next delta frame
-            const nextMap = prevMap ?? new Map<number, BinaryPlayerPose>();
-            for (const p of Object.values(snap.players)) {
-              nextMap.set(p.slotIndex, {
+            targetConn.send(pkt.bytes);
+
+            // Store compact baseline snapshot for ACK-verified delta compression (ring capped at 32)
+            let history = this.pendingPosesByClientTick.get(cid);
+            if (!history) {
+              history = new Map<number, Map<number, BinaryPlayerPose>>();
+              this.pendingPosesByClientTick.set(cid, history);
+            }
+            const tickMap = new Map<number, BinaryPlayerPose>();
+            for (let i = 0; i < playerIds.length; i++) {
+              const p = playersRecord[playerIds[i]];
+              tickMap.set(p.slotIndex, {
                 slotIndex: p.slotIndex,
                 x: p.x, y: p.y, z: p.z,
                 vx: p.vx, vy: p.vy, vz: p.vz,
@@ -725,7 +815,11 @@ export class PeerMultiplayerManager {
                 flags: packPlayerFlags(p),
               });
             }
-            this.lastSentPosesByClient.set(cid, nextMap);
+            history.set(snap.tick, tickMap);
+            if (history.size > 32) {
+              const oldestKey = history.keys().next().value;
+              if (oldestKey !== undefined) history.delete(oldestKey);
+            }
           }
         }
       }
@@ -746,6 +840,16 @@ export class PeerMultiplayerManager {
     }
     this.clientConns.forEach((c) => c.close());
     this.clientConns.clear();
+    this.clientUnreliableConns.forEach((c) => c.close());
+    this.clientUnreliableConns.clear();
+    this.lastAckPosesByClient.clear();
+    this.lastAckTickByClient.clear();
+    this.pendingPosesByClientTick.clear();
+    this.lastClientSnapshot = null;
+    if (this.hostUnreliableConn) {
+      this.hostUnreliableConn.close();
+      this.hostUnreliableConn = null;
+    }
     if (this.hostConn) {
       this.hostConn.close();
       this.hostConn = null;

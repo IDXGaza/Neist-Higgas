@@ -9,7 +9,7 @@ import { GraphicsPreset } from '../types/game';
 /**
  * Pass 16: Merged single-pass comic composite shader (edge outlines + vibrance grade +
  * split tone + vignette + grain + ACES Filmic tone mapping + linear-to-sRGB encode).
- * Replaces 3 separate full-screen passes (Edge + Grade + OutputPass) with 1 pass!
+ * Always writes opaque alpha = 1.0 so the canvas compositor never bleeds through.
  */
 const ComicFinalCompositeShader = {
   uniforms: {
@@ -47,8 +47,14 @@ const ComicFinalCompositeShader = {
     uniform float uExposure;
     varying vec2 vUv;
 
+    mediump vec3 sanitizeFiniteRgb(vec3 c) {
+      // Guard against NaN / Inf from HDR targets or mobile drivers
+      vec3 isValid = step(vec3(-1.0), c) * step(c, vec3(64.0));
+      return clamp(mix(vec3(0.0), c, isValid), 0.0, 32.0);
+    }
+
     float linearizeDepth(float depth) {
-      float z = depth * 2.0 - 1.0;
+      float z = clamp(depth, 0.0, 1.0) * 2.0 - 1.0;
       return (2.0 * uNear * uFar) / max(0.0001, uFar + uNear - z * (uFar - uNear));
     }
 
@@ -64,7 +70,7 @@ const ComicFinalCompositeShader = {
 
     vec3 comicRRTAndODTFit(vec3 v) {
       vec3 a = v * (v + 0.0245786) - 0.000090537;
-      vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
+      vec3 b = max(vec3(0.0001), v * (0.983729 * v + 0.4329510) + 0.238081);
       return a / b;
     }
 
@@ -86,16 +92,21 @@ const ComicFinalCompositeShader = {
     }
 
     vec3 comicLinearToSRGB(vec3 c) {
-      return mix(
-        pow(max(c, vec3(0.0)), vec3(0.41666)) * 1.055 - vec3(0.055),
-        c * 12.92,
-        vec3(lessThanEqual(c, vec3(0.0031308)))
+      vec3 safeC = max(c, vec3(0.00001));
+      return clamp(
+        mix(
+          pow(safeC, vec3(0.41666)) * 1.055 - vec3(0.055),
+          c * 12.92,
+          vec3(lessThanEqual(c, vec3(0.0031308)))
+        ),
+        0.0,
+        1.0
       );
     }
 
     void main() {
-      mediump vec4 base = texture2D(tDiffuse, vUv);
-      mediump vec3 rgb = base.rgb;
+      vec4 base = texture2D(tDiffuse, vUv);
+      mediump vec3 rgb = sanitizeFiniteRgb(base.rgb);
 
       // Edge ink outlines (merged directly into final pass)
       if (uEdgeStrength > 0.001) {
@@ -157,10 +168,23 @@ const ComicFinalCompositeShader = {
 
       // Tone mapping + sRGB encode merged in same final pass (saves full OutputPass)
       rgb = comicLinearToSRGB(comicAcesToneMap(rgb * uExposure));
-      gl_FragColor = vec4(rgb, base.a);
+      gl_FragColor = vec4(rgb, 1.0);
     }
   `,
 };
+
+function canRenderHalfFloat(renderer: THREE.WebGLRenderer): boolean {
+  try {
+    const gl = renderer.getContext() as WebGL2RenderingContext;
+    if (!gl) return false;
+    const hasExt =
+      Boolean(gl.getExtension('EXT_color_buffer_float')) ||
+      Boolean(gl.getExtension('EXT_color_buffer_half_float'));
+    return hasExt;
+  } catch {
+    return false;
+  }
+}
 
 export class ComicPostProcessPipeline {
   private composer: EffectComposer;
@@ -174,10 +198,16 @@ export class ComicPostProcessPipeline {
   private edgeAllowedByPreset = true;
   private adaptiveBloomEnabled = true;
   private adaptiveEdgeEnabled = true;
+  private halfFloatSupported = true;
+  private composerFailed = false;
+  private pendingFboCheck = true;
   private lastPostFxMs = 0;
   private lastSceneCalls = 0;
   private lastSceneTris = 0;
   private currentPreset: GraphicsPreset = 'high';
+
+  private lastEffW = 0;
+  private lastEffH = 0;
 
   constructor(
     renderer: THREE.WebGLRenderer,
@@ -188,24 +218,29 @@ export class ComicPostProcessPipeline {
     dpr: number,
     preset: GraphicsPreset,
   ) {
-    const effW = Math.max(2, Math.round(width * dpr));
-    const effH = Math.max(2, Math.round(height * dpr));
+    const effW = Math.max(64, Math.round(width * dpr));
+    const effH = Math.max(64, Math.round(height * dpr));
+    this.lastEffW = effW;
+    this.lastEffH = effH;
 
-    // Single shared depth texture (no redundant second DepthTexture allocation)
+    this.halfFloatSupported = canRenderHalfFloat(renderer);
+    const rtType = this.halfFloatSupported ? THREE.HalfFloatType : THREE.UnsignedByteType;
+
     this.sharedDepthTex = new THREE.DepthTexture(effW, effH);
     this.sharedDepthTex.format = THREE.DepthFormat;
     this.sharedDepthTex.type = THREE.UnsignedIntType;
 
     const rt1 = new THREE.WebGLRenderTarget(effW, effH, {
-      type: THREE.HalfFloatType,
+      type: rtType,
       depthBuffer: true,
       depthTexture: this.sharedDepthTex,
       samples: 0,
     });
 
     this.composer = new EffectComposer(renderer, rt1);
-    this.composer.setPixelRatio(dpr);
-    this.composer.setSize(width, height);
+    // Drive composer strictly in integer pixel dimensions so setSize never uses fractional floats
+    this.composer.setPixelRatio(1);
+    this.composer.setSize(effW, effH);
 
     this.renderPass = new RenderPass(scene, camera);
     const origRenderPass = this.renderPass.render.bind(this.renderPass);
@@ -216,24 +251,34 @@ export class ComicPostProcessPipeline {
     };
     this.composer.addPass(this.renderPass);
 
-    // Quarter-resolution bloom for massive fill-rate savings on mid-range GPUs
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(Math.max(2, Math.round(effW * 0.25)), Math.max(2, Math.round(effH * 0.25))),
-      0.18,
-      0.26,
-      0.97,
-    );
+    const bloomW = Math.max(64, Math.round(effW * 0.25));
+    const bloomH = Math.max(64, Math.round(effH * 0.25));
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.18, 0.26, 0.97);
+    // Prevent NaN/Inf from spreading across all 5 bloom blur mips
+    this.bloomPass.materialHighPassFilter.fragmentShader =
+      this.bloomPass.materialHighPassFilter.fragmentShader.replace(
+        'float v = luminance( texel.xyz );',
+        `texel.rgb = clamp(mix(vec3(0.0), texel.rgb, step(vec3(-1.0), texel.rgb) * step(texel.rgb, vec3(64.0))), 0.0, 16.0);
+        float v = luminance( texel.xyz );`,
+      );
+    this.bloomPass.materialHighPassFilter.needsUpdate = true;
     this.composer.addPass(this.bloomPass);
+    // Re-apply quarter-res bloom size because composer.addPass calls bloomPass.setSize(effW, effH)
+    this.bloomPass.setSize(bloomW, bloomH);
 
     // Single merged final pass: depth edge + color grade + vignette + grain + ACES + sRGB
     this.compositePass = new ShaderPass(ComicFinalCompositeShader);
+    this.compositePass.material.depthTest = false;
+    this.compositePass.material.depthWrite = false;
+    this.compositePass.material.transparent = false;
     this.compositePass.uniforms.uResolution.value.set(effW, effH);
     this.compositePass.uniforms.uNear.value = camera.near;
     this.compositePass.uniforms.uFar.value = camera.far;
     this.compositePass.uniforms.uExposure.value = renderer.toneMappingExposure || 1.04;
+    this.compositePass.needsSwap = false;
     const origCompRender = this.compositePass.render.bind(this.compositePass);
     this.compositePass.render = (ren, writeBuf, readBuf, dt, mask) => {
-      this.compositePass.uniforms.tDepth.value = this.sharedDepthTex;
+      this.compositePass.uniforms.tDepth.value = readBuf?.depthTexture ?? this.sharedDepthTex;
       origCompRender(ren, writeBuf, readBuf, dt, mask);
     };
     this.composer.addPass(this.compositePass);
@@ -242,7 +287,8 @@ export class ComicPostProcessPipeline {
   }
 
   private syncPassToggles(): void {
-    const useBloom = this.bloomAllowedByPreset && this.adaptiveBloomEnabled;
+    const useBloom =
+      this.halfFloatSupported && this.bloomAllowedByPreset && this.adaptiveBloomEnabled;
     const useEdge = this.edgeAllowedByPreset && this.adaptiveEdgeEnabled;
     this.bloomPass.enabled = useBloom;
     this.compositePass.uniforms.uEdgeStrength.value = useEdge
@@ -273,7 +319,7 @@ export class ComicPostProcessPipeline {
   }
 
   public getRenderTargetCount(): number {
-    if (!this.enabled || this.paused) return 0;
+    if (!this.enabled || this.paused || this.composerFailed) return 0;
     return this.bloomPass.enabled ? 3 : 2;
   }
 
@@ -282,15 +328,19 @@ export class ComicPostProcessPipeline {
     this.compositePass.uniforms.uFar.value = far;
   }
 
-  public setSize(width: number, height: number, dpr: number): void {
-    const effW = Math.max(2, Math.round(width * dpr));
-    const effH = Math.max(2, Math.round(height * dpr));
-    this.composer.setPixelRatio(dpr);
-    this.composer.setSize(width, height);
-    this.bloomPass.resolution.set(
-      Math.max(2, Math.round(effW * 0.25)),
-      Math.max(2, Math.round(effH * 0.25)),
-    );
+  public setSize(width: number, height: number, dpr: number, renderScale = 1.0): void {
+    const effW = Math.max(64, Math.round(width * dpr * renderScale));
+    const effH = Math.max(64, Math.round(height * dpr * renderScale));
+    if (effW === this.lastEffW && effH === this.lastEffH) {
+      return;
+    }
+    this.lastEffW = effW;
+    this.lastEffH = effH;
+    this.pendingFboCheck = true;
+    this.composer.setSize(effW, effH);
+    const bloomW = Math.max(64, Math.round(effW * 0.25));
+    const bloomH = Math.max(64, Math.round(effH * 0.25));
+    this.bloomPass.setSize(bloomW, bloomH);
     this.compositePass.uniforms.uResolution.value.set(effW, effH);
   }
 
@@ -307,15 +357,46 @@ export class ComicPostProcessPipeline {
   }
 
   public render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera): void {
-    if (!this.enabled || this.paused) {
+    if (!this.enabled || this.paused || this.composerFailed) {
       this.lastPostFxMs = 0;
+      renderer.setRenderTarget(null);
+      renderer.clear(true, true, false);
       renderer.render(scene, camera);
       this.lastSceneCalls = renderer.info.render.calls;
       this.lastSceneTris = renderer.info.render.triangles;
       return;
     }
+
     const t0 = performance.now();
-    this.composer.render();
+    try {
+      this.composer.render();
+      if (this.pendingFboCheck) {
+        this.pendingFboCheck = false;
+        const gl = renderer.getContext();
+        const rbProps = renderer.properties.get(this.composer.readBuffer) as {
+          __webglFramebuffer?: WebGLFramebuffer;
+        };
+        if (gl && rbProps?.__webglFramebuffer) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, rbProps.__webglFramebuffer);
+          const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          if (status !== gl.FRAMEBUFFER_COMPLETE) {
+            this.composerFailed = true;
+            renderer.setRenderTarget(null);
+            renderer.setClearColor(0x000000, 1);
+            renderer.clear(true, true, false);
+            renderer.render(scene, camera);
+          }
+        }
+      }
+    } catch {
+      this.composerFailed = true;
+      renderer.setRenderTarget(null);
+      renderer.setClearColor(0x000000, 1);
+      renderer.clear(true, true, false);
+      renderer.render(scene, camera);
+    }
+    renderer.setRenderTarget(null);
     this.lastPostFxMs = Number((performance.now() - t0).toFixed(2));
   }
 

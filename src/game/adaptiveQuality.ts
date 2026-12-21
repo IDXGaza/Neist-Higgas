@@ -109,17 +109,18 @@ export class AdaptiveQualityController {
   private headroomSec = 0;
   private slowScaleFrames = 0;
   private fastScaleFrames = 0;
+  private scaleCooldownSec = 0;
   private readonly p95Ring = new Float32Array(240);
   private readonly p95Scratch = new Float32Array(240);
   private p95Head = 0;
   private p95Count = 0;
   public readonly stepLog: string[] = [];
 
-  constructor(preset: GraphicsPreset = 'high', targetFps: 30 | 45 | 60 | 0 = 60) {
+  constructor(preset: GraphicsPreset = 'high', targetFps: 30 | 45 | 60 | 120 | 0 = 60) {
     this.basePreset = preset;
     this.baseline = createInitialQualityState(preset);
     this.state = { ...this.baseline };
-    this.targetFrameMs = targetFps > 0 ? 1000 / targetFps : 16.67;
+    this.targetFrameMs = targetFps > 0 ? 1000 / targetFps : 8.33;
   }
 
   public setPreset(preset: GraphicsPreset): void {
@@ -130,11 +131,12 @@ export class AdaptiveQualityController {
     this.headroomSec = 0;
     this.slowScaleFrames = 0;
     this.fastScaleFrames = 0;
+    this.scaleCooldownSec = 1.0;
     this.p95Count = 0;
   }
 
-  public setTargetFps(fpsCap: 30 | 45 | 60 | 0): void {
-    this.targetFrameMs = fpsCap > 0 ? 1000 / fpsCap : 16.67;
+  public setTargetFps(fpsCap: 30 | 45 | 60 | 120 | 0): void {
+    this.targetFrameMs = fpsCap > 0 ? 1000 / fpsCap : 8.33;
   }
 
   public getBasePreset(): GraphicsPreset {
@@ -164,16 +166,26 @@ export class AdaptiveQualityController {
     if (this.p95Count < this.p95Ring.length) this.p95Count += 1;
 
     if (!this.enabled) return null;
+    if (this.scaleCooldownSec > 0) {
+      this.scaleCooldownSec = Math.max(0, this.scaleCooldownSec - dtSec);
+    }
 
-    // Fast dynamic resolution scaler: 20 slow frames down, 120 fast frames up (0.6..1.0 in 0.05 steps)
-    const downThresh = this.targetFrameMs * 1.18; // ~19.7ms for 60fps
-    const upThresh = this.targetFrameMs * 0.78;   // ~13.0ms for 60fps
+    // Never thrash resolution/effects chasing >60Hz on a 60Hz display or transient spikes.
+    // Always protect smooth 60fps floor (~19.7ms down, ~13ms up) when fpsCap is 60/120/MAX.
+    const budgetMs = Math.max(this.targetFrameMs, 16.67);
+    const downThresh = budgetMs * 1.18; // ~19.7ms for 60/120fps, ~39.3ms for 30fps
+    const upThresh = budgetMs * 0.82;   // ~13.7ms for 60/120fps
 
     if (clamped > downThresh) {
       this.slowScaleFrames += 1;
       this.fastScaleFrames = 0;
-      if (this.slowScaleFrames >= ADAPTIVE_SLOW_FRAMES_FOR_SCALE && this.state.renderScale > ADAPTIVE_RENDER_SCALE_MIN + 0.001) {
+      if (
+        this.scaleCooldownSec <= 0 &&
+        this.slowScaleFrames >= ADAPTIVE_SLOW_FRAMES_FOR_SCALE &&
+        this.state.renderScale > ADAPTIVE_RENDER_SCALE_MIN + 0.001
+      ) {
         this.slowScaleFrames = 0;
+        this.scaleCooldownSec = 1.5;
         const prev = this.state.renderScale;
         const next = Math.max(ADAPTIVE_RENDER_SCALE_MIN, Number((prev - ADAPTIVE_RENDER_SCALE_STEP).toFixed(2)));
         this.state.renderScale = next;
@@ -183,8 +195,13 @@ export class AdaptiveQualityController {
     } else if (clamped < upThresh) {
       this.fastScaleFrames += 1;
       this.slowScaleFrames = 0;
-      if (this.fastScaleFrames >= ADAPTIVE_FAST_FRAMES_FOR_SCALE && this.state.renderScale < this.baseline.renderScale - 0.001) {
+      if (
+        this.scaleCooldownSec <= 0 &&
+        this.fastScaleFrames >= ADAPTIVE_FAST_FRAMES_FOR_SCALE &&
+        this.state.renderScale < this.baseline.renderScale - 0.001
+      ) {
         this.fastScaleFrames = 0;
+        this.scaleCooldownSec = 2.0;
         const prev = this.state.renderScale;
         const next = Math.min(this.baseline.renderScale, Number((prev + ADAPTIVE_RENDER_SCALE_STEP).toFixed(2)));
         this.state.renderScale = next;
@@ -200,7 +217,7 @@ export class AdaptiveQualityController {
     const p95 = this.getCurrentP95Ms();
 
     // 3s sustained p95 over budget -> step down next feature knob
-    if (p95 > this.targetFrameMs * 1.2) {
+    if (p95 > budgetMs * 1.2) {
       this.overBudgetSec += dtSec;
       this.headroomSec = 0;
       if (this.overBudgetSec >= ADAPTIVE_DOWN_WINDOW_SEC) {
@@ -208,7 +225,7 @@ export class AdaptiveQualityController {
         const ev = this.stepDown(p95);
         if (ev) return ev;
       }
-    } else if (p95 < this.targetFrameMs * 0.72) {
+    } else if (p95 < budgetMs * 0.78) {
       // 10s sustained headroom -> step up one knob
       this.headroomSec += dtSec;
       this.overBudgetSec = 0;

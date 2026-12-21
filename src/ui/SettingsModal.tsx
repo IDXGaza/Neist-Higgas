@@ -433,8 +433,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
               <div className="flex items-center gap-1" role="group" aria-label="FPS Cap">
-                {([30, 45, 60, 0] as FpsCapOption[]).map((cap) => {
-                  const active = (hudSettings.fpsCap ?? 60) === cap;
+                {([30, 45, 60, 120, 0] as FpsCapOption[]).map((cap) => {
+                  const active = (hudSettings.fpsCap ?? 120) === cap;
                   const label = cap === 0 ? 'MAX' : `${cap}`;
                   return (
                     <button

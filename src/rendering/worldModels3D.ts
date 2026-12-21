@@ -1373,86 +1373,140 @@ export function updateSafe3DAnimation(
 }
 
 /**
- * Unobstructing low-profile ground Security Plinth & Perimeter Force-Curb around an always-visible safe.
- * Never encloses, blocks, or hides the safe from any 360° angle (max height 0.24m).
+ * Full-height slatted wooden cargo crate matching SAFE_ENCLOSURE_CONFIG (4.4m x 2.8m x 4.4m).
+ * Sturdy timber corner posts, open horizontal slats, diagonal cross-braces, and team-colored
+ * steel corner brackets keep the crate unmistakably visible and readable as breakable cover
+ * while leaving clear gaps to spot the glowing safe inside. Zero coplanar Z-fighting.
  */
 export function createSafeEnclosure3DModel(
   crateTex: THREE.Texture | null,
   accentHex: string,
 ): SafeEnclosure3DModel {
   const root = new THREE.Group();
-  const plinthTex = crateTex ?? getSecurityPlinthTexture();
-  const metalMat = createMangaToonMaterial({
-    color: 0xe2e8f0,
-    map: plinthTex,
+  const timberTex = crateTex ?? getSecurityPlinthTexture();
+  const woodMat = createMangaToonMaterial({
+    color: 0xfff3de,
+    map: timberTex,
     halftoneStrength: 0.08,
   });
-  const emitterMat = createMangaToonMaterial({
-    color: 0x334155,
-    map: plinthTex,
+  const trimWoodMat = createMangaToonMaterial({
+    color: 0xdcb88a,
+    map: timberTex,
     halftoneStrength: 0.08,
+  });
+  const steelMat = createMangaToonMaterial({
+    color: 0x334155,
+    halftoneStrength: 0.06,
   });
   const accentMat = createMangaToonMaterial({
     color: new THREE.Color(accentHex),
-    map: plinthTex,
     halftoneStrength: 0.06,
   });
-  const crackMat = createMangaToonMaterial({ color: 0xf97316, map: plinthTex });
+  const crackMat = createMangaToonMaterial({ color: 0xf97316, halftoneStrength: 0.04 });
 
-  // Segmented 8-sided low armored ground curb sitting at y = 0.02..0.11m (radius 1.62m)
-  // Tangent octagonal collar leaves all 360° horizontal & elevated sightlines to the center safe completely open!
-  const curbGeos: THREE.BufferGeometry[] = [];
-  const segCount = 8;
-  const ringR = 1.62;
-  for (let i = 0; i < segCount; i++) {
-    const ang = (i / segCount) * Math.PI * 2 + Math.PI / 8;
-    const seg = new THREE.BoxGeometry(1.14, 0.09, 0.24);
-    seg.rotateY(-ang + Math.PI / 2);
-    seg.translate(Math.cos(ang) * ringR, 0.065, Math.sin(ang) * ringR);
-    curbGeos.push(seg.toNonIndexed());
+  const H = 2.8;
+  const HALF = 2.2;
+  const postW = 0.32;
+  const postOff = HALF - postW * 0.5; // 2.04 -> outer face flush at ±2.20
+  const span = (postOff - postW * 0.5) * 2; // 3.76 -> fits cleanly between posts
+
+  // 1. Primary timber frame: 4 corner posts + bottom/top/slat rails (merged -> 1 draw call)
+  const woodGeos: THREE.BufferGeometry[] = [];
+  const corners: Array<[number, number]> = [
+    [-postOff, -postOff],
+    [postOff, -postOff],
+    [-postOff, postOff],
+    [postOff, postOff],
+  ];
+  for (const [cx, cz] of corners) {
+    woodGeos.push(new THREE.BoxGeometry(postW, H, postW).translate(cx, H * 0.5, cz).toNonIndexed());
   }
-  const mergedCurbGeo = mergeGeometries(curbGeos, false)!;
-  const crateMesh = new THREE.Mesh(mergedCurbGeo, metalMat);
-  crateMesh.name = 'safe_security_plinth';
-  addInvertedHullOutline(crateMesh, 0.018);
+
+  // Bottom (y=0.20), mid-low (y=0.92), mid-high (y=1.90), and top (y=2.62) slats on all 4 sides
+  const railLevels: Array<{ y: number; h: number; d: number }> = [
+    { y: 0.20, h: 0.28, d: 0.22 },
+    { y: 0.92, h: 0.22, d: 0.16 },
+    { y: 1.90, h: 0.22, d: 0.16 },
+    { y: 2.62, h: 0.28, d: 0.22 },
+  ];
+  for (const lvl of railLevels) {
+    const off = HALF - lvl.d * 0.5 - 0.03; // inset 3cm from outer face to avoid coplanar overlap with posts
+    // North & South (+Z, -Z)
+    woodGeos.push(new THREE.BoxGeometry(span, lvl.h, lvl.d).translate(0, lvl.y, off).toNonIndexed());
+    woodGeos.push(new THREE.BoxGeometry(span, lvl.h, lvl.d).translate(0, lvl.y, -off).toNonIndexed());
+    // East & West (+X, -X)
+    woodGeos.push(new THREE.BoxGeometry(lvl.d, lvl.h, span).translate(off, lvl.y, 0).toNonIndexed());
+    woodGeos.push(new THREE.BoxGeometry(lvl.d, lvl.h, span).translate(-off, lvl.y, 0).toNonIndexed());
+  }
+  const mergedWood = mergeGeometries(woodGeos, false)!;
+  const crateMesh = new THREE.Mesh(mergedWood, woodMat);
+  crateMesh.name = 'safe_wooden_crate';
+  addInvertedHullOutline(crateMesh, 0.02);
   root.add(crateMesh);
 
-  // 4 low diagonal corner ground emitter pylons (y = 0.02..0.22m, well below door bottom!)
-  const pylonGeos: THREE.BufferGeometry[] = [];
-  const accentGeos: THREE.BufferGeometry[] = [];
-  const cornerAngles = [Math.PI * 0.25, Math.PI * 0.75, -Math.PI * 0.75, -Math.PI * 0.25];
-  for (const ang of cornerAngles) {
-    const cx = Math.cos(ang) * 1.88;
-    const cz = Math.sin(ang) * 1.88;
-    pylonGeos.push(new THREE.CylinderGeometry(0.16, 0.21, 0.16, 6).translate(cx, 0.10, cz).toNonIndexed());
-    accentGeos.push(new THREE.CylinderGeometry(0.11, 0.13, 0.05, 6).translate(cx, 0.21, cz).toNonIndexed());
+  // 2. Diagonal wooden cross-braces inset 6cm behind the outer face (zero Z-fighting with slats)
+  const braceGeos: THREE.BufferGeometry[] = [];
+  const braceLen = 4.0;
+  const braceAngle = Math.atan2(2.1, span);
+  const braceOff = HALF - 0.26;
+  // Front (+Z) & Back (-Z)
+  for (const sgn of [1, -1]) {
+    const g = new THREE.BoxGeometry(braceLen, 0.18, 0.10);
+    g.rotateZ(sgn * braceAngle);
+    g.translate(0, 1.41, sgn * braceOff);
+    braceGeos.push(g.toNonIndexed());
   }
-  // Low front ground HP bar housing (z = +1.96, y = 0.02..0.14m -> >= 2cm gap from inner safe)
-  pylonGeos.push(new THREE.BoxGeometry(2.14, 0.11, 0.22).translate(0, 0.075, 1.98).toNonIndexed());
+  // Right (+X) & Left (-X)
+  for (const sgn of [1, -1]) {
+    const g = new THREE.BoxGeometry(0.10, 0.18, braceLen);
+    g.rotateX(sgn * braceAngle);
+    g.translate(sgn * braceOff, 1.41, 0);
+    braceGeos.push(g.toNonIndexed());
+  }
+  const mergedBraces = mergeGeometries(braceGeos, false);
+  if (mergedBraces) {
+    const braceMesh = new THREE.Mesh(mergedBraces, trimWoodMat);
+    braceMesh.name = 'safe_crate_braces';
+    root.add(braceMesh);
+  }
 
-  const mergedPylons = mergeGeometries(pylonGeos, false);
-  if (mergedPylons) {
-    const pylonMesh = new THREE.Mesh(mergedPylons, emitterMat);
-    addInvertedHullOutline(pylonMesh, 0.018);
-    root.add(pylonMesh);
+  // 3. Steel dark backing plate for front HP gauge bar (proud at z = +2.22)
+  const steelGeos: THREE.BufferGeometry[] = [
+    new THREE.BoxGeometry(2.18, 0.22, 0.08).translate(0, 0.56, HALF + 0.01).toNonIndexed(),
+  ];
+  const mergedSteel = mergeGeometries(steelGeos, false);
+  if (mergedSteel) {
+    const steelMesh = new THREE.Mesh(mergedSteel, steelMat);
+    root.add(steelMesh);
+  }
+
+  // 4. Team-colored corner metal bracket caps (top & bottom, proud 3cm past timber)
+  const accentGeos: THREE.BufferGeometry[] = [];
+  for (const [cx, cz] of corners) {
+    accentGeos.push(new THREE.BoxGeometry(0.38, 0.16, 0.38).translate(cx, 0.08, cz).toNonIndexed());
+    accentGeos.push(new THREE.BoxGeometry(0.38, 0.16, 0.38).translate(cx, H - 0.08, cz).toNonIndexed());
   }
   const mergedAccents = mergeGeometries(accentGeos, false);
   if (mergedAccents) {
-    root.add(new THREE.Mesh(mergedAccents, accentMat));
+    const accMesh = new THREE.Mesh(mergedAccents, accentMat);
+    accMesh.name = 'safe_crate_corner_brackets';
+    root.add(accMesh);
   }
 
-  // Ground-level damage spark arcs along the perimeter curb (0.03m proud, never taller than 0.16m)
+  // 5. Progressive orange damage cracks across faces (visible < 78%, < 52%, < 26% HP)
   const crackStages: THREE.Object3D[] = [];
   for (let stage = 0; stage < 3; stage++) {
     const stageBars: THREE.BufferGeometry[] = [];
-    const angOffset = stage * 0.65;
-    for (let k = 0; k < 2; k++) {
-      const a = angOffset + k * Math.PI;
-      const g = new THREE.BoxGeometry(0.68, 0.04, 0.08);
-      g.rotateY(-a + Math.PI / 2);
-      g.translate(Math.cos(a) * ringR, 0.135, Math.sin(a) * ringR);
-      stageBars.push(g.toNonIndexed());
-    }
+    const cy = 0.7 + stage * 0.68;
+    const tilt = stage % 2 === 0 ? 0.36 : -0.36;
+    const front = new THREE.BoxGeometry(1.15, 0.09, 0.06);
+    front.rotateZ(tilt);
+    front.translate((stage - 1) * 0.45, cy, HALF + 0.02);
+    stageBars.push(front.toNonIndexed());
+    const side = new THREE.BoxGeometry(0.06, 0.09, 1.15);
+    side.rotateX(-tilt);
+    side.translate(HALF + 0.02, cy, (1 - stage) * 0.45);
+    stageBars.push(side.toNonIndexed());
     const merged = mergeGeometries(stageBars, false);
     const sg = merged ? new THREE.Mesh(merged, crackMat) : new THREE.Group();
     sg.visible = false;
@@ -1460,10 +1514,10 @@ export function createSafeEnclosure3DModel(
     crackStages.push(sg);
   }
 
-  // Crisp ground-front HP gauge bar (protrudes cleanly 2cm above/in front of housing -> zero Z-fighting)
-  const hpFillMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, map: plinthTex });
-  const hpFillMesh = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.06, 0.10), hpFillMat);
-  hpFillMesh.position.set(0, 0.145, 2.05);
+  // 6. Crisp front HP gauge fill bar (proud 4cm in front of steel plate -> zero Z-fighting)
+  const hpFillMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+  const hpFillMesh = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.12, 0.07), hpFillMat);
+  hpFillMesh.position.set(0, 0.56, HALF + 0.065);
   root.add(hpFillMesh);
 
   return {
@@ -1499,7 +1553,11 @@ export function updateSafeEnclosure3DAnimation(
   );
 
   if (hitTimer > 0) {
-    model.root.rotation.z = Math.sin(elapsed * 48) * 0.02;
+    const k = Math.min(1, hitTimer / 0.28);
+    model.root.rotation.z = Math.sin(elapsed * 52) * 0.045 * k;
+    const sq = 1.0 + Math.sin(elapsed * 60) * 0.035 * k;
+    model.root.scale.set(sq, 1.0 - (sq - 1.0) * 0.7, sq);
+    model.hpFillMat.color.setHex(0xffffff);
   } else {
     model.root.rotation.z = 0;
   }

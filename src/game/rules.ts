@@ -1345,11 +1345,12 @@ export function findClosestClosedRivalSafe(
   let bestScore = Infinity;
   for (const s of Object.values(snapshot.safes)) {
     if (s.ownerId === player.id || s.isOpen || s.shieldTimer > 0) continue;
-    if (Math.abs(s.y - player.y) > 2.6) continue;
+    const maxYDiff = s.enclosureBroken ? 2.6 : SAFE_ENCLOSURE_CONFIG.height + 1.1;
+    if (Math.abs(s.y - player.y) > maxYDiff) continue;
     const centerDist = Math.hypot(s.x - player.x, s.z - player.z);
     const surfaceDist = getSafeSurfaceDistance(player.x, player.z, s);
-    const maxSurface = Math.max(1.8, maxDist - (s.enclosureBroken ? 0.9 : 1.5));
-    const maxCenter = s.enclosureBroken ? maxDist : maxDist + 1.0;
+    const maxSurface = Math.max(1.8, maxDist - (s.enclosureBroken ? 0.9 : 1.3));
+    const maxCenter = s.enclosureBroken ? maxDist : maxDist + 1.2;
     if (centerDist <= maxCenter || surfaceDist <= maxSurface) {
       if (
         !isPathClear(player.x, player.y + 1.1, player.z, s.x, s.y + 1.0, s.z, 0.08, world, {

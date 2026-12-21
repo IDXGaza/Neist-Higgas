@@ -764,7 +764,7 @@ export class MatchHostSimulation {
           ) {
             this.rattleBashedSafes.add(safeKey);
             if (!safe.enclosureBroken) {
-              this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.rattleBashDamage);
+              this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.rattleBashDamage, p.x, p.z);
               TELEMETRY.recordAbilityOutcome('rattle_bash', 'hit');
               continue;
             }
@@ -1516,25 +1516,30 @@ export class MatchHostSimulation {
           const hitZ = prevZ + segDz * bestSafeT;
           const dmg = Math.max(1, Math.round(bestSafe.maxHp * 0.15));
           if (owner) {
-            const res = applyDamageToSafe(bestSafe, owner, dmg, this.snapshot, false, false, false);
-            if (res.actualDamage > 0) {
+            if (!bestSafe.enclosureBroken) {
+              this.damageSafeEnclosure(bestSafe, Math.max(SAFE_ENCLOSURE_CONFIG.barePunchDamage, dmg), hitX, hitZ);
               TELEMETRY.recordDecoyOutcome('safe_hit');
+            } else {
+              const res = applyDamageToSafe(bestSafe, owner, dmg, this.snapshot, false, false, false);
+              if (res.actualDamage > 0) {
+                TELEMETRY.recordDecoyOutcome('safe_hit');
+              }
+              if (res.triggeredLockStage) {
+                this.triggerSafeLockShockwave(bestSafe);
+              }
+              this.callbacks.onFx(
+                createComicEffect(
+                  res.blockedBySecurityLock ? 'text' : 'box_pop',
+                  bestSafe.x,
+                  bestSafe.y + 1.5,
+                  bestSafe.z,
+                  1.9,
+                  res.blockedBySecurityLock ? 'LOCKED!' : undefined,
+                  res.blockedBySecurityLock ? '#ef4444' : undefined,
+                ),
+              );
+              this.callbacks.onFx(createComicEffect('sparks', bestSafe.x, bestSafe.y + 1.3, bestSafe.z, 1.8));
             }
-            if (res.triggeredLockStage) {
-              this.triggerSafeLockShockwave(bestSafe);
-            }
-            this.callbacks.onFx(
-              createComicEffect(
-                res.blockedBySecurityLock ? 'text' : 'box_pop',
-                bestSafe.x,
-                bestSafe.y + 1.5,
-                bestSafe.z,
-                1.9,
-                res.blockedBySecurityLock ? 'LOCKED!' : undefined,
-                res.blockedBySecurityLock ? '#ef4444' : undefined,
-              ),
-            );
-            this.callbacks.onFx(createComicEffect('sparks', bestSafe.x, bestSafe.y + 1.3, bestSafe.z, 1.8));
           }
           this.callbacks.onFx(createComicEffect('smoke', hitX, prevY + 1.0, hitZ, 1.6));
           this.snapshot.hazards.splice(i, 1);
@@ -1836,7 +1841,7 @@ export class MatchHostSimulation {
                   }))
               ) {
                 if (!safe.enclosureBroken) {
-                  this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.dynamiteDamage);
+                  this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.dynamiteDamage, h.x, h.z);
                 } else {
                   const res = applyDamageToSafe(
                     safe,
@@ -2882,9 +2887,15 @@ export class MatchHostSimulation {
         if (safe.ownerId === p.id || safe.shieldTimer > 0) continue;
         const surfDist = getSafeSurfaceDistance(p.x, p.z, safe);
         const dist = Math.hypot(safe.x - p.x, safe.z - p.z);
-        if ((dist > Math.max(3.8, punchReach) && surfDist > 2.2) || Math.abs(safe.y - p.y) > 2.4) continue;
+        const maxYDiff = safe.enclosureBroken ? 2.4 : SAFE_ENCLOSURE_CONFIG.height + 1.1;
+        const maxCenterDist = safe.enclosureBroken ? Math.max(3.8, punchReach) : Math.max(4.4, punchReach + 0.8);
+        const maxSurfDist = safe.enclosureBroken ? 2.2 : 2.45;
+        if ((dist > maxCenterDist && surfDist > maxSurfDist) || Math.abs(safe.y - p.y) > maxYDiff) continue;
+        const targetY = safe.enclosureBroken
+          ? safe.y + 1.0
+          : Math.min(safe.y + SAFE_ENCLOSURE_CONFIG.height - 0.3, Math.max(safe.y + 0.6, p.y + 0.9));
         if (
-          !isPathClear(p.x, p.y + 1.1, p.z, safe.x, safe.y + 1.0, safe.z, 0.08, this.collisionWorld, {
+          !isPathClear(p.x, p.y + 1.1, p.z, safe.x, targetY, safe.z, 0.08, this.collisionWorld, {
             ignoreSafeOwnerId: safe.ownerId,
             includeSafe: false,
           })
@@ -2892,7 +2903,7 @@ export class MatchHostSimulation {
           continue;
         }
         if (!safe.enclosureBroken) {
-          this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.barePunchDamage);
+          this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.barePunchDamage, p.x, p.z);
           break;
         }
         if ((safe.securityLockStage ?? 0) > 0) {
@@ -2953,18 +2964,35 @@ export class MatchHostSimulation {
     }
   }
 
-  private damageSafeEnclosure(safe: SafeState, damage: number): void {
+  private damageSafeEnclosure(
+    safe: SafeState,
+    damage: number,
+    fromX?: number,
+    fromZ?: number,
+  ): void {
     const res = applyDamageToSafeEnclosure(safe, damage);
+    safe.underAttackTimer = Math.max(safe.underAttackTimer, 0.9);
+    // Place sparks/text on the visible outer crate face toward the attacker instead of hidden inside
+    let fxX = safe.x;
+    let fxZ = safe.z;
+    if (fromX !== undefined && fromZ !== undefined) {
+      const dx = fromX - safe.x;
+      const dz = fromZ - safe.z;
+      const len = Math.hypot(dx, dz) || 1;
+      const faceOff = SAFE_ENCLOSURE_CONFIG.halfExtent + 0.35;
+      fxX = safe.x + (dx / len) * faceOff;
+      fxZ = safe.z + (dz / len) * faceOff;
+    }
     if (res.brokenNow) {
       this.rebuildDynamicCollisionWorld();
-      this.callbacks.onFx(createComicEffect('bam', safe.x, safe.y + 1.8, safe.z, 2.5));
+      this.callbacks.onFx(createComicEffect('bam', fxX, safe.y + 1.8, fxZ, 2.5));
       this.callbacks.onFx(
-        createComicEffect('text', safe.x, safe.y + 2.6, safe.z, 2.2, 'BOX BROKEN!', '#f59e0b'),
+        createComicEffect('text', fxX, safe.y + 2.9, fxZ, 2.2, 'BOX BROKEN!', '#f59e0b'),
       );
     } else {
-      this.callbacks.onFx(createComicEffect('sparks', safe.x, safe.y + 1.4, safe.z, 1.7));
+      this.callbacks.onFx(createComicEffect('sparks', fxX, safe.y + 1.5, fxZ, 1.9));
       this.callbacks.onFx(
-        createComicEffect('text', safe.x, safe.y + 2.3, safe.z, 1.6, `${safe.enclosureHp} HP`, '#fbbf24'),
+        createComicEffect('text', fxX, safe.y + 2.6, fxZ, 1.8, `${safe.enclosureHp} HP`, '#fbbf24'),
       );
     }
   }
@@ -3174,7 +3202,7 @@ export class MatchHostSimulation {
         const safe = findClosestClosedRivalSafe(p, this.snapshot, 4.2, this.collisionWorld);
         if (safe) {
           if (!safe.enclosureBroken) {
-            this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.batDamage);
+            this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.batDamage, p.x, p.z);
             break;
           }
           const batDmg = Math.max(1, Math.round(safe.maxHp * BAT_CONFIG.safeDamageFraction));
@@ -3352,7 +3380,7 @@ export class MatchHostSimulation {
         const safe = findClosestClosedRivalSafe(p, this.snapshot, 4.2, this.collisionWorld);
         if (safe) {
           if (!safe.enclosureBroken) {
-            this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.crowbarDamage);
+            this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.crowbarDamage, p.x, p.z);
             break;
           }
           const hadLock = (safe.securityLockStage ?? 0) > 0;
@@ -3444,7 +3472,7 @@ export class MatchHostSimulation {
         const safe = findClosestClosedRivalSafe(p, this.snapshot, 4.0, this.collisionWorld);
         if (safe) {
           if (!safe.enclosureBroken) {
-            this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.blowtorchDamage);
+            this.damageSafeEnclosure(safe, SAFE_ENCLOSURE_CONFIG.blowtorchDamage, p.x, p.z);
             break;
           }
           const torchDmg = Math.max(

@@ -93,7 +93,7 @@ export interface HudButtonLayout {
   scale: number; // 0.6..1.6
 }
 
-export type FpsCapOption = 30 | 45 | 60 | 0;
+export type FpsCapOption = 30 | 45 | 60 | 120 | 0;
 
 export interface HudSettings {
   opacity: number; // 0.35..1.0
@@ -104,7 +104,7 @@ export interface HudSettings {
   showTargetLockIndicator?: boolean;
   graphicsPreset?: GraphicsPreset;
   autoQuality?: boolean; // default true
-  fpsCap?: FpsCapOption; // 30 | 45 | 60 | 0 (unlimited)
+  fpsCap?: FpsCapOption; // 30 | 45 | 60 | 120 | 0 (unlimited)
   batterySaver?: boolean; // 30 fps, medium-low settings
   showFpsCounter?: boolean;
   showPerfOverlay?: boolean; // detailed Pass 16 perf overlay

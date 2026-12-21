@@ -548,7 +548,7 @@ export const DEFAULT_HUD_SETTINGS: HudSettings = {
   showTargetLockIndicator: true,
   graphicsPreset: 'high' as GraphicsPreset,
   autoQuality: true,
-  fpsCap: 60,
+  fpsCap: 120,
   batterySaver: false,
   showFpsCounter: false,
   showPerfOverlay: false,

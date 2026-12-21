@@ -228,7 +228,7 @@ export default function App() {
     rendererRef.current?.setComfortMode(Boolean(hudSettings.comfortMode));
     rendererRef.current?.setGraphicsPreset(hudSettings.graphicsPreset ?? 'high');
     rendererRef.current?.setAutoQuality(hudSettings.autoQuality ?? true);
-    rendererRef.current?.setFpsCap(hudSettings.fpsCap ?? 60);
+    rendererRef.current?.setFpsCap(hudSettings.fpsCap ?? 120);
     rendererRef.current?.setBatterySaver(Boolean(hudSettings.batterySaver));
   }, [
     hudSettings.debugOverlay,
@@ -550,18 +550,17 @@ export default function App() {
 
         latestSnapshotRef.current = snap;
         if (prev) {
-          const prevKeys = Object.keys(prev.safes);
-          const snapKeys = Object.keys(snap.safes);
-          let needsCollisionRebuild = prevKeys.length !== snapKeys.length;
-          if (!needsCollisionRebuild) {
-            for (const key of snapKeys) {
-              if (Boolean(prev.safes[key]?.enclosureBroken) !== Boolean(snap.safes[key]?.enclosureBroken)) {
-                needsCollisionRebuild = true;
-                break;
-              }
+          let prevCount = 0;
+          for (const _ in prev.safes) prevCount += 1;
+          let snapCount = 0;
+          let needsCollisionRebuild = false;
+          for (const key in snap.safes) {
+            snapCount += 1;
+            if (Boolean(prev.safes[key]?.enclosureBroken) !== Boolean(snap.safes[key]?.enclosureBroken)) {
+              needsCollisionRebuild = true;
             }
           }
-          if (needsCollisionRebuild) {
+          if (needsCollisionRebuild || prevCount !== snapCount) {
             collisionWorldRef.current = buildCollisionWorld(Object.values(snap.safes));
           }
         }
@@ -949,7 +948,7 @@ export default function App() {
     sceneRenderer.setComfortMode(Boolean(hudSettingsRef.current.comfortMode));
     sceneRenderer.setGraphicsPreset(hudSettingsRef.current.graphicsPreset ?? 'high');
     sceneRenderer.setAutoQuality(hudSettingsRef.current.autoQuality ?? true);
-    sceneRenderer.setFpsCap(hudSettingsRef.current.fpsCap ?? 60);
+    sceneRenderer.setFpsCap(hudSettingsRef.current.fpsCap ?? 120);
     sceneRenderer.setBatterySaver(Boolean(hudSettingsRef.current.batterySaver));
     sceneRenderer.setPaused(phaseRef.current === 'paused');
 
